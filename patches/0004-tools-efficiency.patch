@@ -1,0 +1,370 @@
+From e4197f7f344a0ddad55044c8dcdb30742f3abd3d Mon Sep 17 00:00:00 2001
+From: rpi-termux patch builder <rpi-termux@localhost>
+Date: Mon, 21 Dec 2026 12:04:09 +0000
+Subject: [PATCH] tools: make file and shell operations efficient on Termux
+
+
+diff --git a/crates/rpi-tools/src/file_io_tests.rs b/crates/rpi-tools/src/file_io_tests.rs
+index 5d706949..ba84ba54 100644
+--- a/crates/rpi-tools/src/file_io_tests.rs
++++ b/crates/rpi-tools/src/file_io_tests.rs
+@@ -344,7 +344,7 @@ async fn capabilities_four_combinations_keep_disk_and_buffer_separate() {
+             .await
+             .unwrap(),
+         );
+-        assert_eq!(read, if read_text { "buffer" } else { "disk" });
++        assert_eq!(read, if read_text { "1\tbuffer" } else { "1\tdisk" });
+         let write = run(
+             create_write_tool(&ctx),
+             serde_json::json!({"path":"buffer", "content":"written"}),
+@@ -424,7 +424,7 @@ async fn ranged_read_offset_once_sentinel_eof_zero_and_default_cap() {
+         .await
+         .unwrap(),
+     );
+-    assert!(text.starts_with("two\n\n["));
++    assert!(text.starts_with("2\ttwo\n\n["));
+     assert!(text.contains("offset=3"));
+     assert!(text.contains("total line count unknown"));
+     assert!(matches!(
+@@ -446,7 +446,7 @@ async fn ranged_read_offset_once_sentinel_eof_zero_and_default_cap() {
+             .await
+             .unwrap()
+         ),
+-        "four"
++        "4\tfour"
+     );
+     assert_eq!(
+         output(
+@@ -519,7 +519,7 @@ async fn blank_line_pages_advance_without_skipping_at_the_byte_boundary() {
+                 .await
+                 .unwrap()
+         ),
+-        "\n"
++        "1\t\n"
+     );
+ }
+ 
+diff --git a/crates/rpi-tools/src/os_env.rs b/crates/rpi-tools/src/os_env.rs
+index 10458560..515489d6 100644
+--- a/crates/rpi-tools/src/os_env.rs
++++ b/crates/rpi-tools/src/os_env.rs
+@@ -316,22 +316,12 @@ impl OsExecutionEnv {
+         {
+             windows_probe_bash().await
+         }
+-        // POSIX.
++        // POSIX (Termux: $PREFIX/bin/bash, then PATH lookup; never assume /bin).
+         #[cfg(not(windows))]
+         {
+-            if std::path::Path::new("/bin/bash").is_file() {
+-                return Ok(bash_shell_config(PathBuf::from("/bin/bash")));
++            if let Some(shell) = crate::resolve_posix_shell() {
++                return Ok(bash_shell_config(shell));
+             }
+-            // `which bash` fallback.
+-            if let Some(found) =
+-                run_command("which", &["bash"], std::time::Duration::from_millis(5000)).await
+-            {
+-                let trimmed = found.trim();
+-                if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+-                    return Ok(bash_shell_config(PathBuf::from(trimmed)));
+-                }
+-            }
+-            // sh fallback.
+             Ok(bash_shell_config(PathBuf::from("sh")))
+         }
+     }
+@@ -563,6 +553,7 @@ async fn windows_probe_bash() -> Result<ShellConfig, ExecutionError> {
+ /// Run a quick command, capture stdout, with a timeout. Mirrors `runCommand`
+ /// (used only by shell detection). Returns `None` on spawn failure / timeout /
+ /// empty stdout.
++#[cfg(windows)]
+ async fn run_command(cmd: &str, args: &[&str], timeout: std::time::Duration) -> Option<String> {
+     let mut command = tokio::process::Command::new(cmd);
+     command.args(args);
+@@ -1464,6 +1455,33 @@ async fn read_cancellable(
+ 
+ /// Observe cancellation immediately before opening the destination. Once
+ /// truncation can begin, wait for the write and report its actual I/O result.
++fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
++    let mut current = path.to_path_buf();
++    for _ in 0..40 {
++        match std::fs::symlink_metadata(&current) {
++            Ok(metadata) if metadata.file_type().is_symlink() => {
++                let link = std::fs::read_link(&current)?;
++                current = if link.is_absolute() {
++                    link
++                } else {
++                    current
++                        .parent()
++                        .filter(|parent| !parent.as_os_str().is_empty())
++                        .unwrap_or_else(|| Path::new("."))
++                        .join(link)
++                };
++            }
++            Ok(_) => return Ok(current),
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(current),
++            Err(error) => return Err(error),
++        }
++    }
++    Err(std::io::Error::new(
++        std::io::ErrorKind::InvalidInput,
++        "too many levels of symbolic links",
++    ))
++}
++
+ async fn write_cancellable(
+     path: PathBuf,
+     content: FileContent,
+@@ -1475,9 +1493,31 @@ async fn write_cancellable(
+         let path = task_path.to_string_lossy();
+         check_cancel_file(cancel.as_ref(), Some(&path))?;
+         let write = || -> std::io::Result<()> {
+-            let mut file = std::fs::File::create(&task_path)?;
+-            file.write_all(content.as_bytes())?;
+-            file.flush()
++            let target_path = resolve_write_target(&task_path)?;
++            let parent = target_path
++                .parent()
++                .filter(|parent| !parent.as_os_str().is_empty())
++                .unwrap_or_else(|| Path::new("."));
++            std::fs::create_dir_all(parent)?;
++            let existing_permissions = match std::fs::metadata(&target_path) {
++                Ok(metadata) => {
++                    // Preserve direct-write permission semantics: prove the
++                    // existing target is writable before replacing it, and
++                    // keep its permission bits on the replacement file.
++                    std::fs::OpenOptions::new().write(true).open(&target_path)?;
++                    Some(metadata.permissions())
++                }
++                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
++                Err(error) => return Err(error),
++            };
++            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
++            temp.write_all(content.as_bytes())?;
++            temp.as_file_mut().flush()?;
++            if let Some(permissions) = existing_permissions {
++                temp.as_file().set_permissions(permissions)?;
++            }
++            temp.persist(&target_path).map_err(|error| error.error)?;
++            Ok(())
+         };
+         write().map_err(|error| io_to_file_error(error, Some(&path)))
+     })
+diff --git a/crates/rpi-tools/src/tools/bash.rs b/crates/rpi-tools/src/tools/bash.rs
+index 72a1e6f9..4e99c5d1 100644
+--- a/crates/rpi-tools/src/tools/bash.rs
++++ b/crates/rpi-tools/src/tools/bash.rs
+@@ -133,15 +133,11 @@ impl BashTool {
+         Tool {
+             name: "bash".to_string(),
+             description: format!(
+-                "Execute a Bash command in the current working directory using Bash/POSIX syntax, even on Windows. PowerShell cmdlets (Get-ChildItem, Select-Object, Select-String) are not valid here; use ls, find, rg, and POSIX pipelines instead. Returns stdout and \
+-                 stderr. Output is truncated to last {DEFAULT_MAX_LINES} lines or {kb}KB \
+-                 (whichever is hit first). If truncated, full output is saved to a temp file. \
+-                 Defaults to a {default_timeout}-second timeout; provide timeout in seconds to override it. \
+-                 A non-zero exit code is a command result: probe commands such as grep (no match) or \
+-                 git config --get (missing key) legitimately return 1. Read the output before deciding \
+-                 whether to retry; details carries exit_code and failure_kind. \
+-                 Always pass `description`: a concise 5-10 word summary of the command's purpose \
+-                 (e.g. \"Run the test suite\"); hosts show it in the collapsed tool row.",
++                "Run a Bash/POSIX command in cwd (also on Windows). Merges stdout/stderr, strips ANSI, \
++                 keeps the last {DEFAULT_MAX_LINES} lines/{kb}KB and saves the full log to a temp file. \
++                 Defaults to a {default_timeout}-second timeout; pass timeout to override. A non-zero exit \
++                 is a command result: check exit_code/failure_kind before retrying. Pass description \
++                 (5-10 words).",
+                 kb = DEFAULT_MAX_BYTES / 1024
+             ),
+             parameters: rpi_ai::types::Schema::new(params),
+diff --git a/crates/rpi-tools/src/tools/edit.rs b/crates/rpi-tools/src/tools/edit.rs
+index c55822fc..56d544a8 100644
+--- a/crates/rpi-tools/src/tools/edit.rs
++++ b/crates/rpi-tools/src/tools/edit.rs
+@@ -77,7 +77,7 @@ impl EditTool {
+         let params = schemars::schema_for!(EditInput);
+         Tool {
+             name: "edit".to_string(),
+-            description: "Edit a single file using exact text replacement. Before editing, use read to inspect the current target region and copy oldText from that output, preserving whitespace and excluding display line numbers or truncation markers. If matching fails, read the target region again and rebuild the edit from the current content before retrying. Every edits[].oldText must match a unique, non-overlapping region of the original file. Each edit is matched against the same original file snapshot, not incrementally after earlier edits. Do not include overlapping or nested edits. If two changes affect the same block or nearby lines, merge them into one edit. Choose enough surrounding lines from the read output to make each oldText occur exactly once in the entire file; do not use a repeated statement or short identifier alone. If multiple matches are reported, use their line numbers and context to expand oldText for the intended location before retrying. Use camelCase oldText/newText fields.".to_string(),
++            description: "Apply one or more exact-text edits to a file atomically. Each edits[].oldText must match a unique, non-overlapping region of the original snapshot; copy text from read output and add context if ambiguous. Use camelCase oldText/newText fields.".to_string(),
+             parameters: rpi_ai::types::Schema::new(
+                 serde_json::to_value(params).unwrap_or_default(),
+             ),
+diff --git a/crates/rpi-tools/src/tools/read.rs b/crates/rpi-tools/src/tools/read.rs
+index 71ef48e7..ffa9b6d7 100644
+--- a/crates/rpi-tools/src/tools/read.rs
++++ b/crates/rpi-tools/src/tools/read.rs
+@@ -18,7 +18,7 @@ use serde::Deserialize;
+ use tokio_util::sync::CancellationToken;
+ 
+ use crate::env::{ExecutionEnv, FileKind};
+-use crate::error::FileError;
++use crate::error::{FileError, FileErrorCode};
+ use crate::file_io::{
+     resolve_client_path, FileIOOperation, FileIOReadRange, FileIORouter, FileIOSnapshot,
+ };
+@@ -122,14 +122,16 @@ impl ReadTool {
+         Tool {
+             name: "read".to_string(),
+             description: format!(
+-                "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). \
+-                 Images are sent as attachments. For text files, output is truncated to {DEFAULT_MAX_LINES} \
+-                 lines or {kb}KB (whichever is hit first). Use offset/limit for large files. When you need \
+-                 the full file, continue with offset until complete.",
++                "Read a file (text or image). Text output is line-numbered and truncated to \
++                 {DEFAULT_MAX_LINES} lines or {kb}KB; use offset/limit to continue.",
+                 kb = DEFAULT_MAX_BYTES / 1024
+             ),
+-            parameters: rpi_ai::types::Schema::new(serde_json::to_value(params).unwrap_or_default()),
+-            constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema { strict: ConstrainedStrictness::Prefer }),
++            parameters: rpi_ai::types::Schema::new(
++                serde_json::to_value(params).unwrap_or_default(),
++            ),
++            constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema {
++                strict: ConstrainedStrictness::Prefer,
++            }),
+         }
+     }
+ }
+@@ -202,6 +204,9 @@ impl AgentTool for ReadTool {
+                         self.image_processor.as_deref(),
+                     ));
+                 }
++                if bytes.contains(&0) {
++                    return Err(file_err_to_agent(binary_file_error()));
++                }
+                 eager_text_page(&bytes, &input)
+             }
+         };
+@@ -239,6 +244,9 @@ async fn read_local(
+                 if detect_supported_image_mime_type(&first).is_some() {
+                     return file.read_all().await.map(LocalRead::Bytes);
+                 }
++                if first.contains(&0) {
++                    return Err(binary_file_error());
++                }
+                 let page = read_text_preview(&*file, length, first, input).await?;
+                 return Ok(LocalRead::Page(page));
+             }
+@@ -272,6 +280,34 @@ fn eager_text_page(bytes: &[u8], input: &ReadInput) -> TextPage {
+     }
+ }
+ 
++fn binary_file_error() -> FileError {
++    FileError::new(
++        FileErrorCode::Invalid,
++        "File appears to be binary (contains NUL bytes); use bash for binary files.",
++    )
++}
++
++/// Prefix each content line with its 1-based line number for display.
++/// Keeps a trailing newline and leaves empty content empty.
++fn numbered_content(content: &str, first_line: usize) -> String {
++    if content.is_empty() {
++        return String::new();
++    }
++    let ends_with_newline = content.ends_with('\n');
++    let body = content.strip_suffix('\n').unwrap_or(content);
++    let mut out = String::with_capacity(content.len() + 16);
++    for (index, line) in body.split('\n').enumerate() {
++        if index > 0 {
++            out.push('\n');
++        }
++        out.push_str(&format!("{}\t{}", first_line + index, line));
++    }
++    if ends_with_newline {
++        out.push('\n');
++    }
++    out
++}
++
+ fn text_result(page: TextPage, input: &ReadInput) -> Result<AgentToolResult, AgentError> {
+     let TextPage {
+         truncation,
+@@ -306,13 +342,13 @@ fn text_result(page: TextPage, input: &ReadInput) -> Result<AgentToolResult, Age
+         } else {
+             format!(" ({} limit)", format_size(DEFAULT_MAX_BYTES))
+         };
+-        let mut output = truncation.content.clone();
++        let mut output = numbered_content(&truncation.content, first);
+         output.push_str(&format!(
+             "\n\n[Showing lines {first}-{end} of {file_lines}{budget}. Use offset={next} to continue.]"
+         ));
+         (output, Some(truncation))
+     } else {
+-        let mut output = truncation.content;
++        let mut output = numbered_content(&truncation.content, first);
+         let end = start + selected_lines;
+         if input.limit.is_some() && end < file_lines {
+             let remaining = file_lines - end;
+@@ -383,7 +419,7 @@ async fn client_text_result(
+             max_bytes: Some(DEFAULT_MAX_BYTES),
+         },
+     );
+-    let mut output = truncation.content.clone();
++    let mut output = numbered_content(&truncation.content, offset as usize);
+     if truncation.first_line_exceeds_limit {
+         output = format!(
+             "[Line {offset} exceeds {} display limit. Client text was not displayed.]",
+diff --git a/crates/rpi-tools/src/tools/read_preview.rs b/crates/rpi-tools/src/tools/read_preview.rs
+index b0abdb21..56dec737 100644
+--- a/crates/rpi-tools/src/tools/read_preview.rs
++++ b/crates/rpi-tools/src/tools/read_preview.rs
+@@ -3,7 +3,7 @@
+ 
+ use super::{start_line, ReadInput};
+ use crate::env::ReadFile;
+-use crate::error::FileError;
++use crate::error::{FileError, FileErrorCode};
+ use crate::truncate::{
+     truncate_head, TruncationLimit, TruncationOptions, TruncationResult, DEFAULT_MAX_BYTES,
+ };
+@@ -29,6 +29,12 @@ pub(super) async fn read_text_preview(
+     let mut decoder = encoding_rs::UTF_8.new_decoder_without_bom_handling();
+     let mut decoded = String::new();
+     loop {
++        if bytes.contains(&0) {
++            return Err(FileError::new(
++                FileErrorCode::Invalid,
++                "File appears to be binary (contains NUL bytes); use bash for binary files.",
++            ));
++        }
+         let last = offset == length;
+         if preview.selection_complete() {
+             // An ASCII newline is preserved by lossy UTF-8 decoding, so
+diff --git a/crates/rpi-tools/src/tools/write.rs b/crates/rpi-tools/src/tools/write.rs
+index 3dc585d6..afdc364a 100644
+--- a/crates/rpi-tools/src/tools/write.rs
++++ b/crates/rpi-tools/src/tools/write.rs
+@@ -93,6 +93,7 @@ impl AgentTool for WriteTool {
+             .map_err(|e| AgentError::Validation(format!("write input invalid: {e}")))?;
+         let path_for_msg = input.path.clone();
+         let content = input.content;
++        let content_len = content.len();
+ 
+         // Freeze authority before any local path resolution or queue access.
+         let client = match &self.file_io {
+@@ -170,7 +171,7 @@ impl AgentTool for WriteTool {
+         .await;
+ 
+         let preview = preview.map_err(file_err_to_agent)?;
+-        let message = format!("Successfully wrote to {path_for_msg}");
++        let message = format!("ok ({} bytes)", content_len);
+         let details = if signal.is_cancelled() {
+             diff_skipped("cancelled")
+         } else {
+diff --git a/crates/rpi-tools/tests/read_truncation.rs b/crates/rpi-tools/tests/read_truncation.rs
+index 02166ab3..b8a8f430 100644
+--- a/crates/rpi-tools/tests/read_truncation.rs
++++ b/crates/rpi-tools/tests/read_truncation.rs
+@@ -65,7 +65,7 @@ async fn read_replaces_invalid_utf8_like_text_decoder() {
+         .await
+         .expect("invalid UTF-8 should be lossily decoded");
+     let out = text_output(&result);
+-    assert_eq!(out, "a\u{fffd}b");
++    assert_eq!(out, "1\ta\u{fffd}b");
+ }
+ struct TestImageProcessor;
+ 
+-- 
+2.47.3
+

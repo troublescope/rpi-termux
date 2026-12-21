@@ -1,0 +1,698 @@
+From abaf5cfb3e8b19dad740a5e3edadbed399def4cf Mon Sep 17 00:00:00 2001
+From: rpi-termux patch builder <rpi-termux@localhost>
+Date: Mon, 21 Dec 2026 12:04:09 +0000
+Subject: [PATCH] termux: persist mouse preference and clean terminal capture
+ on exit
+
+
+diff --git a/crates/rpi-cli/src/args.rs b/crates/rpi-cli/src/args.rs
+index c7c48dfc..2af97128 100644
+--- a/crates/rpi-cli/src/args.rs
++++ b/crates/rpi-cli/src/args.rs
+@@ -168,6 +168,8 @@ pub struct Args {
+     pub native_tui: bool,
+     /// `--tui-footer full|context|hidden|auto` controls the built-in footer.
+     pub tui_footer: TuiFooter,
++    /// `--no-mouse`: disable terminal mouse tracking for this run (also NO_MOUSE=1).
++    pub no_mouse: bool,
+ 
+     /// `--list-models [search]`: list the merged model catalog and exit.
+     /// `Some("")` represents the bare flag; `None` means absent.
+@@ -431,6 +433,7 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
+                 | "-a"
+                 | "--no-approve"
+                 | "-na"
++                | "--no-mouse"
+                 | "--offline"
+                 | "--no-native-durable"
+                 | "--no-session"
+@@ -570,6 +573,7 @@ pub(crate) fn parse_startup_args(args: &[String], package: bool) -> Args {
+                 }
+             }
+             "--no-session" => result.no_session = true,
++            "--no-mouse" => result.no_mouse = true,
+             "--no-tools" | "-nt" => result.no_tools = true,
+             "--no-builtin-tools" | "-nbt" => result.no_builtin_tools = true,
+             // `--native-durable` remains accepted for scripts during the
+@@ -1016,6 +1020,7 @@ pub fn print_help() {
+   --native-tui                   Use the deprecated built-in TUI for this launch
+   --tui-mode <mode>              TUI buffer: regular or fullscreen (macOS default: regular)
+   --tui-footer <mode>            Native TUI footer: full (default), context, hidden, or auto
++  --no-mouse                     Disable terminal mouse tracking for this run (also NO_MOUSE=1)
+   --list-models [search]         List available models (with optional fuzzy search)
+   --offline                      Disable startup network operations (same as RPI_OFFLINE=1)
+   --export <file>                Export a JSONL session to HTML and exit
+@@ -1065,8 +1070,8 @@ pub fn print_help() {
+                                 inspect; submit/receipt; optional profiles and
+                                 administrative-* (Unix; authenticated IPC;
+                                 see `rpi host --help`)
+-  update                       Update the rpi CLI from GitHub releases
+-                                (Homebrew installs use `brew upgrade rpi`)
++  update                       Update rpi from the Termux fork releases
++                                (--check, --version <tag>, --rollback)
+   updates check --json          Report cached host/extension update state as JSON
+   updates refresh --json        Check registries, then report update state as JSON
+   auth login|check|logout        Manage persisted credentials in ~/.rpi/auth.json
+diff --git a/crates/rpi-cli/src/interactive_tui.rs b/crates/rpi-cli/src/interactive_tui.rs
+index eaaefbda..9e151044 100644
+--- a/crates/rpi-cli/src/interactive_tui.rs
++++ b/crates/rpi-cli/src/interactive_tui.rs
+@@ -1302,6 +1302,20 @@ pub(crate) async fn interactive_tui_with_terminal(
+         );
+     // ---- TUI + containers ----
+     let tui = Arc::new(TuiAltScreen::new(terminal.output(), true, None));
++    let mouse_enabled = crate::settings::resolve_mouse_enabled_from_settings(
++        &saved_settings,
++        &project_settings,
++        project_trusted,
++        args.no_mouse,
++    );
++    tui.set_mouse_enabled(mouse_enabled);
++    let _terminal_guard = crate::terminal_guard::TerminalGuard::install(&tui);
++    let signal_tx = tx.clone();
++    let signal_task = tokio::spawn(async move {
++        crate::terminal_guard::wait_for_termination_signal().await;
++        crate::terminal_guard::disable_active_mouse();
++        let _ = signal_tx.send(TuiMessage::Exit);
++    });
+     // Plugin `ask_user` prompts (runtime action 17). Attaching marks this
+     // session as interactive so a detached/headless host fails loudly instead
+     // of returning a fabricated answer. The mailbox is session-scoped (held in
+@@ -2156,10 +2170,13 @@ pub(crate) async fn interactive_tui_with_terminal(
+         let mut windows_paste_run = WindowsPasteRun::default();
+         if crate::key_trace::enabled() {
+             crate::key_trace::note(&format!(
+-                "--- rpi TUI key trace start pid={} TERM={} raw_mode={} ---",
++                "--- rpi TUI key trace start pid={} TERM={} raw_mode={} file={} ---",
+                 std::process::id(),
+                 std::env::var("TERM").unwrap_or_else(|_| "(unset)".to_string()),
+                 crossterm::terminal::is_raw_mode_enabled().unwrap_or(false),
++                crate::key_trace::path()
++                    .map(|path| path.display().to_string())
++                    .unwrap_or_default(),
+             ));
+         }
+         loop {
+@@ -2439,6 +2456,9 @@ pub(crate) async fn interactive_tui_with_terminal(
+                 }
+                 continue;
+             };
++            // Raw decoded event before any protocol normalization, so a
++            // Termux/touchscreen sequence can be diagnosed from the log.
++            crate::key_trace::key(&key, "raw");
+             let key = rpi_tui::terminal::normalize_key_event_with_protocol(
+                 key,
+                 tui_for_key.terminal().info().supports_kitty_keyboard,
+@@ -3156,6 +3176,7 @@ pub(crate) async fn interactive_tui_with_terminal(
+                     &tui_for_key,
+                     &keybindings_for_key,
+                     &key,
++                    true,
+                 )
+             {
+                 continue;
+@@ -4219,6 +4240,8 @@ pub(crate) async fn interactive_tui_with_terminal(
+     if let Some(key_handle) = key_handle {
+         let _ = key_handle.await;
+     }
++    signal_task.abort();
++    let _ = signal_task.await;
+     tick_handle.abort();
+     let _ = tick_handle.await;
+     if let Some(handle) = drain_handle {
+diff --git a/crates/rpi-cli/src/interactive_tui/settings.rs b/crates/rpi-cli/src/interactive_tui/settings.rs
+index 3975cc58..cd5ee350 100644
+--- a/crates/rpi-cli/src/interactive_tui/settings.rs
++++ b/crates/rpi-cli/src/interactive_tui/settings.rs
+@@ -210,6 +210,17 @@ pub(super) fn settings_menu_items(
+         )
+         .with_description("Show a compact upgrade notice (applies on restart)")
+         .with_values(&["true", "false"]),
++        SettingItem::new(
++            "mouse",
++            "Mouse support",
++            bool_setting_value(settings.mouse().unwrap_or_else(|| {
++                crate::settings::default_mouse_enabled_for(rpi_tools::is_termux())
++            })),
++        )
++        .with_description(
++            "Turn off if the on-screen keyboard does not open on tap (Termux) (restart required)",
++        )
++        .with_values(&["true", "false"]),
+         SettingItem::new(
+             "terminal-progress",
+             "Terminal progress",
+@@ -346,6 +357,11 @@ pub(super) fn apply_setting_change(
+             settings.collapse_changelog = Some(as_bool());
+             None
+         }
++        "mouse" => {
++            let terminal = settings.terminal.get_or_insert_with(Default::default);
++            terminal.mouse = Some(as_bool());
++            None
++        }
+         "terminal-progress" => {
+             settings.show_terminal_progress = Some(as_bool());
+             None
+diff --git a/crates/rpi-cli/src/interactive_tui/tests.rs b/crates/rpi-cli/src/interactive_tui/tests.rs
+index a8837ed3..ebfe6a54 100644
+--- a/crates/rpi-cli/src/interactive_tui/tests.rs
++++ b/crates/rpi-cli/src/interactive_tui/tests.rs
+@@ -973,6 +973,7 @@ fn settings_menu_covers_the_wired_settings_surface() {
+             "cache-miss-notices",
+             "quiet-startup",
+             "collapse-changelog",
++            "mouse",
+             "terminal-progress",
+             "fullscreen-copy-on-select",
+             "double-escape-action",
+@@ -1330,6 +1331,7 @@ fn tui_startup_settings_read_native_nested_terminal_block() {
+             show_images: Some(false),
+             show_terminal_progress: Some(false),
+             clear_on_shrink: None,
++            mouse: None,
+         }),
+         ..Default::default()
+     };
+@@ -1347,6 +1349,7 @@ fn tui_startup_settings_flat_keys_win_over_nested_terminal_block() {
+             show_images: Some(false),
+             show_terminal_progress: None,
+             clear_on_shrink: None,
++            mouse: None,
+         }),
+         ..Default::default()
+     };
+diff --git a/crates/rpi-cli/src/key_trace.rs b/crates/rpi-cli/src/key_trace.rs
+index d47bb2f8..eee66fa2 100644
+--- a/crates/rpi-cli/src/key_trace.rs
++++ b/crates/rpi-cli/src/key_trace.rs
+@@ -1,10 +1,10 @@
+ //! Env-gated key-event tracing for diagnosing terminal input problems
+ //! (remote/mobile clients, "Enter inserted a newline", paste-vs-typed Enter…).
+ //!
+-//! Enable with `RPI_DEBUG_KEYS=1` (appends to `<temp>/rpi-keys.log`) or
+-//! `RPI_DEBUG_KEYS=<path>` to pick the file. Every key the TUI dispatches is
+-//! appended as one line — wall clock, key code, modifiers, event kind, plus a
+-//! caller-supplied note (the paste-burst decision, for example):
++//! Enable with `RPI_KEYDEBUG=1` (or the legacy `RPI_DEBUG_KEYS=1`; appends to
++//! `<temp>/rpi-keys.log`) or `RPI_KEYDEBUG=<path>` to pick the file. Every raw
++//! key event the TUI receives is appended as one line — wall clock, key code,
++//! modifiers, event kind, plus a caller-supplied note:
+ //!
+ //! ```text
+ //! 2026-09-24T12:00:01.234Z code=Char('h') mods=NONE kind=Press
+@@ -33,7 +33,10 @@ fn target() -> Option<&'static std::path::PathBuf> {
+     static TARGET: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+     TARGET
+         .get_or_init(|| {
+-            let value = std::env::var("RPI_DEBUG_KEYS").ok()?;
++            let value = std::env::var("RPI_KEYDEBUG")
++                .ok()
++                .filter(|value| !value.trim().is_empty())
++                .or_else(|| std::env::var("RPI_DEBUG_KEYS").ok())?;
+             let value = value.trim();
+             if value.is_empty() || value == "0" {
+                 return None;
+diff --git a/crates/rpi-cli/src/lib.rs b/crates/rpi-cli/src/lib.rs
+index 82415125..82f64861 100644
+--- a/crates/rpi-cli/src/lib.rs
++++ b/crates/rpi-cli/src/lib.rs
+@@ -85,6 +85,7 @@ pub mod settings;
+ mod side_questions;
+ pub mod source_info;
+ mod startup_diagnostics;
++mod terminal_guard;
+ pub mod themes;
+ pub mod timings;
+ mod transcript_navigation;
+diff --git a/crates/rpi-cli/src/settings.rs b/crates/rpi-cli/src/settings.rs
+index f52c1770..8d1c7cc5 100644
+--- a/crates/rpi-cli/src/settings.rs
++++ b/crates/rpi-cli/src/settings.rs
+@@ -274,6 +274,11 @@ pub struct TerminalSettings {
+     /// `terminal.clearOnShrink` — clear empty rows when content shrinks.
+     #[serde(default)]
+     pub clear_on_shrink: Option<bool>,
++    /// `terminal.mouse` — enable terminal mouse tracking (wheel, clicks).
++    /// Defaults to false on Termux so taps reach the on-screen keyboard, and
++    /// true elsewhere. An explicitly saved value always wins.
++    #[serde(default)]
++    pub mouse: Option<bool>,
+ }
+ 
+ impl Settings {
+@@ -415,6 +420,68 @@ impl Settings {
+                 .and_then(|t| t.show_terminal_progress)
+         })
+     }
++
++    /// Explicitly saved mouse-tracking preference (`terminal.mouse`), if any.
++    pub fn mouse(&self) -> Option<bool> {
++        self.terminal.as_ref().and_then(|t| t.mouse)
++    }
++}
++
++/// Default mouse tracking: disabled in Termux so screen taps open the soft
++/// keyboard instead of being consumed as mouse events; enabled elsewhere.
++pub fn default_mouse_enabled_for(is_termux: bool) -> bool {
++    !is_termux
++}
++
++/// Resolve mouse tracking from a saved setting, per-run overrides, and the
++/// platform default. `--no-mouse` and `NO_MOUSE=1` always win.
++pub fn resolve_mouse_enabled_with(
++    saved: Option<bool>,
++    no_mouse_flag: bool,
++    no_mouse_env: Option<&str>,
++    is_termux: bool,
++) -> bool {
++    if no_mouse_flag
++        || no_mouse_env.is_some_and(|value| {
++            matches!(
++                value.trim().to_ascii_lowercase().as_str(),
++                "1" | "true" | "yes"
++            )
++        })
++    {
++        return false;
++    }
++    saved.unwrap_or_else(|| default_mouse_enabled_for(is_termux))
++}
++
++/// Process-level mouse decision for one launch.
++pub fn resolve_mouse_enabled(settings: &Settings, no_mouse_flag: bool) -> bool {
++    let env = std::env::var("NO_MOUSE").ok();
++    resolve_mouse_enabled_with(
++        settings.mouse(),
++        no_mouse_flag,
++        env.as_deref(),
++        rpi_tools::is_termux(),
++    )
++}
++
++/// Global/project settings with the documented project-precedence rule.
++pub fn resolve_mouse_enabled_from_settings(
++    global: &Settings,
++    project_settings: &[Settings],
++    project_trusted: bool,
++    no_mouse_flag: bool,
++) -> bool {
++    let saved = if project_trusted {
++        project_settings
++            .iter()
++            .find_map(Settings::mouse)
++            .or_else(|| global.mouse())
++    } else {
++        global.mouse()
++    };
++    let env = std::env::var("NO_MOUSE").ok();
++    resolve_mouse_enabled_with(saved, no_mouse_flag, env.as_deref(), rpi_tools::is_termux())
+ }
+ 
+ fn parse_non_negative_token_count(value: &serde_json::Value) -> Option<i64> {
+@@ -725,6 +792,14 @@ fn save_settings_to_path(
+             obj.remove("keybindings");
+         }
+     }
++    if let Some(mouse) = settings.mouse() {
++        let terminal = obj
++            .entry("terminal".to_string())
++            .or_insert_with(|| serde_json::Value::Object(Default::default()));
++        if let Some(terminal) = terminal.as_object_mut() {
++            terminal.insert("mouse".to_string(), serde_json::Value::Bool(mouse));
++        }
++    }
+     match settings.double_escape_action.as_deref() {
+         Some(action) if !action.trim().is_empty() => {
+             obj.insert(
+@@ -1380,6 +1455,51 @@ mod scoped_tests {
+         assert_eq!(reloaded.show_terminal_progress(), Some(false));
+     }
+ 
++    #[test]
++    fn mouse_default_follows_termux_and_explicit_overrides_win() {
++        assert!(!default_mouse_enabled_for(true));
++        assert!(default_mouse_enabled_for(false));
++        assert!(!resolve_mouse_enabled_with(None, false, None, true));
++        assert!(resolve_mouse_enabled_with(None, false, None, false));
++        // A saved value always beats the platform default.
++        assert!(resolve_mouse_enabled_with(Some(true), false, None, true));
++        assert!(!resolve_mouse_enabled_with(Some(false), false, None, false));
++        // Per-run overrides always force mouse off.
++        assert!(!resolve_mouse_enabled_with(Some(true), true, None, false));
++        assert!(!resolve_mouse_enabled_with(
++            Some(true),
++            false,
++            Some("1"),
++            false
++        ));
++        assert!(!resolve_mouse_enabled_with(
++            Some(true),
++            false,
++            Some("true"),
++            false
++        ));
++        assert!(resolve_mouse_enabled_with(
++            Some(true),
++            false,
++            Some("0"),
++            false
++        ));
++    }
++
++    #[test]
++    fn mouse_setting_persists_in_nested_terminal_block_and_roundtrips() {
++        let mut settings = Settings::default();
++        assert_eq!(settings.mouse(), None);
++        settings.terminal = Some(TerminalSettings {
++            mouse: Some(false),
++            ..Default::default()
++        });
++        assert_eq!(settings.mouse(), Some(false));
++        let parsed: Settings =
++            serde_json::from_str(r#"{ "terminal": { "mouse": true } }"#).unwrap();
++        assert_eq!(parsed.mouse(), Some(true));
++    }
++
+     #[test]
+     fn nested_terminal_block_is_accepted_as_a_fallback() {
+         // upstream nests `showImages` / `showTerminalProgress` under
+diff --git a/crates/rpi-cli/src/tui_shell.rs b/crates/rpi-cli/src/tui_shell.rs
+index c8253711..f61e1e3f 100644
+--- a/crates/rpi-cli/src/tui_shell.rs
++++ b/crates/rpi-cli/src/tui_shell.rs
+@@ -85,6 +85,12 @@ pub(crate) async fn run_driver_tui_with_echo<D: SessionDriver>(
+         false,
+         None,
+     ));
++    let mouse_enabled = crate::settings::resolve_mouse_enabled(
++        &crate::settings::load_settings().unwrap_or_default(),
++        false,
++    );
++    tui.set_mouse_enabled(mouse_enabled);
++    let _terminal_guard = crate::terminal_guard::TerminalGuard::install(&tui);
+     crate::transcript_navigation::install(&tui, keybindings.clone());
+     tui.set_layout_root(Some(root));
+     tui.set_focus(Some(editor.clone()));
+@@ -174,6 +180,7 @@ async fn run_loop<D: SessionDriver>(
+     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+     let (dialog_tx, mut dialog_rx) = tokio::sync::mpsc::unbounded_channel();
+     let mut dialogs = ShellDialogs::new(dialog_tx);
++    let mut termination = Box::pin(crate::terminal_guard::wait_for_termination_signal());
+     loop {
+         dialogs.sync_view(editor_slot, editor, tui);
+         tokio::select! {
+@@ -218,7 +225,7 @@ async fn run_loop<D: SessionDriver>(
+                         tui.request_render(false);
+                     }
+                     Event::Key(key) if key.kind != KeyEventKind::Release => {
+-                        crate::key_trace::key(&key, "driver-tui");
++                        crate::key_trace::key(&key, "raw driver-tui");
+                         if is_ctrl(&key, 'c') {
+                             let had_dialog = dialogs.has_active();
+                             for cancel in dialogs.clear() {
+@@ -231,7 +238,12 @@ async fn run_loop<D: SessionDriver>(
+                                 break;
+                             }
+                         } else if !dialogs.handle_key(key)
+-                            && !crate::transcript_navigation::handle_key(tui, keybindings, &key) {
++                            && !crate::transcript_navigation::handle_key(
++                                tui,
++                                keybindings,
++                                &key,
++                                editor.get_text().is_empty(),
++                            ) {
+                             editor.handle_key(key);
+                         }
+                         tui.request_render(false);
+@@ -266,6 +278,10 @@ async fn run_loop<D: SessionDriver>(
+                     }
+                 }
+             }
++            _ = termination.as_mut() => {
++                crate::terminal_guard::disable_active_mouse();
++                break;
++            }
+             _ = ticker.tick() => {
+                 // Size watchdog: an event can be missed (or arrive before the
+                 // window rectangle moves), and a fullscreen frame must always
+diff --git a/crates/rpi-tui/src/terminal.rs b/crates/rpi-tui/src/terminal.rs
+index 02da48bc..5fdf650c 100644
+--- a/crates/rpi-tui/src/terminal.rs
++++ b/crates/rpi-tui/src/terminal.rs
+@@ -4,6 +4,7 @@
+ //! using crossterm.
+ 
+ use std::io::{self, IsTerminal, Write};
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
+@@ -141,6 +142,11 @@ pub trait Terminal: Send + Sync {
+     /// Disable mouse events.
+     fn disable_mouse(&self);
+ 
++    /// Configure whether mouse tracking is allowed for this session.
++    /// Default no-op for virtual/host terminals; ProcessTerminal stores it so
++    /// `enable_mouse` becomes a no-op when disabled.
++    fn set_mouse_enabled(&self, _enabled: bool) {}
++
+     /// Enter terminal raw mode (required for `event::read()` to deliver
+     /// individual key events without line buffering). Pairs with
+     /// [`Terminal::stop`], which exits raw mode.
+@@ -202,6 +208,7 @@ pub trait Terminal: Send + Sync {
+ pub struct ProcessTerminal {
+     info: Mutex<TerminalInfo>,
+     running: Mutex<bool>,
++    mouse_enabled: AtomicBool,
+     writer: Mutex<Box<dyn Write + Send + Sync>>,
+     #[cfg(windows)]
+     mouse_captured: Mutex<bool>,
+@@ -238,6 +245,7 @@ impl ProcessTerminal {
+         Self {
+             info: Mutex::new(info),
+             running: Mutex::new(false),
++            mouse_enabled: AtomicBool::new(mouse_tracking_enabled_by_default()),
+             writer: Mutex::new(Box::new(io::stdout())),
+             #[cfg(windows)]
+             mouse_captured: Mutex::new(false),
+@@ -257,7 +265,7 @@ impl ProcessTerminal {
+     }
+ 
+     fn configure_mouse_tracking(&self) {
+-        if mouse_tracking_enabled_by_default() {
++        if self.mouse_enabled.load(Ordering::Acquire) {
+             self.enable_mouse();
+         } else {
+             self.disable_mouse();
+@@ -323,6 +331,28 @@ impl Default for ProcessTerminal {
+     }
+ }
+ 
++impl Drop for ProcessTerminal {
++    fn drop(&mut self) {
++        let running = self.running.lock().map(|value| *value).unwrap_or(false);
++        if running {
++            // Best-effort terminal cleanup if the process exits with a live
++            // terminal object instead of going through an explicit stop().
++            #[cfg(not(windows))]
++            self.write("\x1b[?1006l\x1b[?1002l\x1b[?1000l");
++            #[cfg(windows)]
++            if *self
++                .mouse_captured
++                .lock()
++                .unwrap_or_else(|p| p.into_inner())
++            {
++                let mut writer = self.writer.lock().unwrap_or_else(|p| p.into_inner());
++                let _ = crossterm::execute!(&mut *writer, event::DisableMouseCapture);
++            }
++            self.flush();
++        }
++    }
++}
++
+ impl Terminal for ProcessTerminal {
+     fn info(&self) -> TerminalInfo {
+         self.info.lock().map(|i| i.clone()).unwrap_or_default()
+@@ -362,6 +392,9 @@ impl Terminal for ProcessTerminal {
+     }
+ 
+     fn enable_mouse(&self) {
++        if !self.mouse_enabled.load(Ordering::Acquire) {
++            return;
++        }
+         #[cfg(windows)]
+         {
+             let mut captured = self
+@@ -381,6 +414,10 @@ impl Terminal for ProcessTerminal {
+         self.write("\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+     }
+ 
++    fn set_mouse_enabled(&self, enabled: bool) {
++        self.mouse_enabled.store(enabled, Ordering::Release);
++    }
++
+     fn disable_mouse(&self) {
+         #[cfg(windows)]
+         {
+diff --git a/crates/rpi-tui/src/tui_alt_screen.rs b/crates/rpi-tui/src/tui_alt_screen.rs
+index ba187914..a4953b11 100644
+--- a/crates/rpi-tui/src/tui_alt_screen.rs
++++ b/crates/rpi-tui/src/tui_alt_screen.rs
+@@ -226,6 +226,7 @@ pub struct TuiAltScreen {
+     /// global, which a second screen, a reconnect, or a terminal restart would
+     /// silently invalidate.
+     kitty_uploads: Mutex<crate::terminal_image::KittyUploads>,
++    mouse_enabled: AtomicBool,
+ }
+ 
+ /// Locate the old live-screen boundary in a revised logical document. The
+@@ -407,6 +408,7 @@ impl TuiAltScreen {
+             selection: crate::selection::SelectionState::new(),
+             thinking_regions: Mutex::new(Vec::new()),
+             kitty_uploads: Mutex::new(crate::terminal_image::KittyUploads::new()),
++            mouse_enabled: AtomicBool::new(true),
+         }
+     }
+ 
+@@ -620,6 +622,28 @@ impl TuiAltScreen {
+         self.stick_to_bottom.lock().map(|s| *s).unwrap_or(true)
+     }
+ 
++    /// Configure whether this screen may capture the mouse. Disabled keeps
++    /// taps free for the terminal (Termux soft keyboard) and always writes the
++    /// mouse-reset sequence so a prior capture cannot linger.
++    pub fn set_mouse_enabled(&self, enabled: bool) {
++        self.mouse_enabled.store(enabled, Ordering::Release);
++        if let Ok(terminal) = self.terminal.lock() {
++            terminal.set_mouse_enabled(enabled);
++            if !enabled {
++                terminal.disable_mouse();
++                terminal.flush();
++            }
++        }
++    }
++
++    /// Best-effort mouse-reset usable from Drop/panic/signal cleanup paths.
++    pub fn disable_mouse_capture(&self) {
++        if let Ok(terminal) = self.terminal.lock() {
++            terminal.disable_mouse();
++            terminal.flush();
++        }
++    }
++
+     /// Set a clickable label shown while the follow-end primary view is scrolled up.
+     /// The label is recomputed for each frame, allowing live theme and key hints.
+     pub fn set_scroll_to_end_indicator(
+@@ -1098,8 +1122,9 @@ impl TuiAltScreen {
+             self.enter_alt_screen();
+         }
+         if let Ok(terminal) = self.terminal.lock() {
++            terminal.set_mouse_enabled(self.mouse_enabled.load(Ordering::Acquire));
+             terminal.enter_raw_mode();
+-            if self.uses_main_screen() {
++            if self.uses_main_screen() || !self.mouse_enabled.load(Ordering::Acquire) {
+                 terminal.disable_mouse();
+             } else {
+                 terminal.enable_mouse();
+@@ -1839,6 +1864,7 @@ impl TUI for TuiAltScreen {
+         // rely on `start()`). The asynchronous interactive path uses
+         // `start_readerless` instead to avoid a competing stdin reader.
+         if let Ok(terminal) = self.terminal.lock() {
++            terminal.set_mouse_enabled(self.mouse_enabled.load(Ordering::Acquire));
+             terminal.start(
+                 Box::new(move |event: InputEvent| {
+                     if !*running.lock().unwrap() {
+@@ -1848,7 +1874,7 @@ impl TUI for TuiAltScreen {
+                 }),
+                 Box::new(move || {}),
+             );
+-            if self.uses_main_screen() {
++            if self.uses_main_screen() || !self.mouse_enabled.load(Ordering::Acquire) {
+                 terminal.disable_mouse();
+             } else {
+                 terminal.enable_mouse();
+@@ -1962,10 +1988,12 @@ impl TuiAltScreen {
+             self.enter_alt_screen();
+         }
+         if let Ok(terminal) = self.terminal.lock() {
++            terminal.set_mouse_enabled(self.mouse_enabled.load(Ordering::Acquire));
+             terminal.enter_raw_mode();
+-            if self.uses_main_screen() {
++            if self.uses_main_screen() || !self.mouse_enabled.load(Ordering::Acquire) {
+                 // Give wheel/touchpad gestures back to the terminal emulator;
+-                // it can now scroll its native history smoothly.
++                // it can now scroll its native history smoothly, and taps stay
++                // available to the on-screen keyboard when mouse support is off.
+                 terminal.disable_mouse();
+             } else {
+                 // On macOS enter_raw_mode intentionally leaves mouse tracking
+-- 
+2.47.3
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rpi-termux patch refresh <rpi-termux@localhost>
+Subject: [PATCH] mouse setting: record raw key bytes in diagnostics
+
+diff --git a/crates/rpi-cli/src/key_trace.rs b/crates/rpi-cli/src/key_trace.rs
+index eee66fa2124432b3f563c5ff8bf03db99938481e..62798608fe95e21d60f21598b0e94eb306e4e7b6 100644
+--- a/crates/rpi-cli/src/key_trace.rs
++++ b/crates/rpi-cli/src/key_trace.rs
+@@ -22,6 +22,7 @@
+ //! Tracing is off unless the env var is set: when disabled the cost is a single
+ //! `OnceLock` lookup per key.
+ 
++use std::fmt::Write as FmtWrite;
+ use std::io::Write;
+ use std::sync::OnceLock;
+ use std::time::{SystemTime, UNIX_EPOCH};
+@@ -66,8 +67,9 @@ pub fn key(event: &KeyEvent, note: &str) {
+         return;
+     };
+     let mut line = format!(
+-        "{} code={} mods={} kind={:?}",
++        "{} raw_bytes={} code={} mods={} kind={:?}",
+         timestamp(),
++        raw_bytes(event),
+         code_name(event.code),
+         modifiers_name(event.modifiers),
+         event.kind
+@@ -80,6 +82,37 @@ pub fn key(event: &KeyEvent, note: &str) {
+     append(path, &line);
+ }
+ 
++/// Return the byte sequence normally used by a terminal for this key.
++/// Crossterm exposes decoded events rather than the bytes consumed by its
++/// parser, so the logger records the equivalent raw sequence before any rpi
++/// key normalization. Printable keys use their UTF-8 bytes.
++fn raw_bytes(event: &KeyEvent) -> String {
++    let bytes: Vec<u8> = match event.code {
++        KeyCode::Char(ch) => {
++            let mut encoded = [0; 4];
++            ch.encode_utf8(&mut encoded).as_bytes().to_vec()
++        }
++        KeyCode::Enter => vec![b'\r'],
++        KeyCode::Tab => vec![b'\t'],
++        KeyCode::Backspace => vec![0x7f],
++        KeyCode::Esc => vec![0x1b],
++        KeyCode::Up => b"\x1b[A".to_vec(),
++        KeyCode::Down => b"\x1b[B".to_vec(),
++        KeyCode::Right => b"\x1b[C".to_vec(),
++        KeyCode::Left => b"\x1b[D".to_vec(),
++        KeyCode::Home => b"\x1b[H".to_vec(),
++        KeyCode::End => b"\x1b[F".to_vec(),
++        KeyCode::PageUp => b"\x1b[5~".to_vec(),
++        KeyCode::PageDown => b"\x1b[6~".to_vec(),
++        _ => Vec::new(),
++    };
++    let mut encoded = String::with_capacity(bytes.len().saturating_mul(3));
++    for byte in bytes {
++        let _ = write!(encoded, "{byte:02x}");
++    }
++    encoded
++}
++
+ /// Append a free-form note (startup banner, terminal info, …).
+ pub fn note(text: &str) {
+     let Some(path) = target() else {

@@ -1,0 +1,176 @@
+From 213f367c448c288c1a7ccc04c62cfed2fb45d749 Mon Sep 17 00:00:00 2001
+From: rpi-termux patch builder <rpi-termux@localhost>
+Date: Mon, 21 Dec 2026 12:04:09 +0000
+Subject: [PATCH] termux: resolve runtime paths and shell without Linux
+ assumptions
+
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 0c6177eb..22533dd7 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -31,7 +31,7 @@ rust-version = "1.88"
+ license = "MIT"
+ repository = "https://github.com/bigfish1913/pi-rust"
+ homepage = "https://rpi.laofu.online/"
+-version = "1.4.0"
++version = "1.4.0"
+ authors = ["BigFish <fuwei201473@gmail.com>"]
+ 
+ [workspace.dependencies]
+@@ -51,7 +51,7 @@ schemars = { version = "0.8", features = ["preserve_order"] }
+ jsonschema = "0.18"
+ 
+ # HTTP / SSE (used by anthropic provider, M3)
+-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream"] }
++reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "json", "stream"] }
+ bytes = "1"
+ eventsource-stream = "0.2"
+ memchr = "2"
+diff --git a/crates/rpi-cli/src/host/area.rs b/crates/rpi-cli/src/host/area.rs
+index f884e8ec..9f333832 100644
+--- a/crates/rpi-cli/src/host/area.rs
++++ b/crates/rpi-cli/src/host/area.rs
+@@ -336,16 +336,20 @@ fn profile(cwd: &Path, opts: &AreaSettings, directory: &Path) -> Result<Value> {
+         .filter(|path| path.is_absolute())
+         .ok_or("could not resolve HOME")?;
+     let tools = opts.tools.clone().unwrap_or_else(|| vec!["read".into()]);
++    let path = std::env::var("PATH").unwrap_or_default();
++    let shell = rpi_tools::resolve_posix_shell()
++        .map(|path| path.to_string_lossy().into_owned())
++        .unwrap_or_else(|| "sh".to_owned());
+     let id = AgentId::new();
+     let session_id = Uuid::new_v4().to_string();
+-    let path = directory.join(format!("{session_id}.jsonl"));
++    let session_path = directory.join(format!("{session_id}.jsonl"));
+     Ok(json!({
+         "agent":{"id": id, "name":"agent", "cwd":cwd,
+-            "session":{"id":session_id,"path":path},
++            "session":{"id":session_id,"path":session_path},
+             "model":{"provider":provider,"model":model.id}, "tools":tools},
+         "runtime":runtime.models, "providerValues":values,
+-        "toolEnvironment":{"HOME":home,"PATH":"/usr/bin:/bin:/usr/sbin:/sbin"},
+-        "shell":"/bin/sh", "approvedTools":tools, "thinking":resolved.thinking_level,
++        "toolEnvironment":{"HOME":home,"PATH":path},
++        "shell":shell, "approvedTools":tools, "thinking":resolved.thinking_level,
+     }))
+ }
+ 
+diff --git a/crates/rpi-cli/src/interactive_tui/run.rs b/crates/rpi-cli/src/interactive_tui/run.rs
+index 24cd7da0..fa41ef5e 100644
+--- a/crates/rpi-cli/src/interactive_tui/run.rs
++++ b/crates/rpi-cli/src/interactive_tui/run.rs
+@@ -585,7 +585,7 @@ pub(super) fn is_remote_session() -> bool {
+ pub(super) fn linux_needs_osc52_clipboard() -> bool {
+     cfg!(target_os = "linux")
+         && std::env::var_os("DISPLAY").is_none_or(|value| value.is_empty())
+-        && std::env::var_os("TERMUX_VERSION").is_none_or(|value| value.is_empty())
++        && !rpi_tools::is_termux()
+ }
+ 
+ /// An attachment advertises its OSC 52 limit for SSH and Linux clients without
+diff --git a/crates/rpi-cli/src/local_host.rs b/crates/rpi-cli/src/local_host.rs
+index e40958d2..8a3aea97 100644
+--- a/crates/rpi-cli/src/local_host.rs
++++ b/crates/rpi-cli/src/local_host.rs
+@@ -38,7 +38,12 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+ const DEFAULT_MAX_AGENTS: usize = 32;
+ const MAX_CONFIGURED_AGENTS: usize = 256;
+ const MAX_CAPACITY_REJECTIONS: usize = 8;
+-const SHORT_SOCKET_ROOT: &str = "/tmp";
++fn short_socket_root() -> PathBuf {
++    std::env::var_os("TMPDIR")
++        .filter(|value| !value.is_empty())
++        .map(PathBuf::from)
++        .unwrap_or_else(std::env::temp_dir)
++}
+ 
+ #[derive(Default, Deserialize)]
+ #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+@@ -352,7 +357,7 @@ fn socket_path(directory: &Path) -> Result<PathBuf, String> {
+     if SocketAddr::from_pathname(&local).is_ok() {
+         return Ok(local);
+     }
+-    let root = Path::new(SHORT_SOCKET_ROOT).join(format!("rpi-host-{}", current_uid()));
++    let root = short_socket_root().join(format!("rpi-host-{}", current_uid()));
+     ensure_private_directory(&root)?;
+     let digest = Sha256::digest(directory.as_os_str().as_bytes());
+     let token: String = digest[..16]
+@@ -932,7 +937,7 @@ mod tests {
+     fn long_host_directories_fall_back_to_a_bindable_short_socket() {
+         let root = tempfile::Builder::new()
+             .prefix("rh-long-")
+-            .tempdir_in("/tmp")
++            .tempdir()
+             .unwrap();
+         let long = root.path().join("d".repeat(80));
+         std::fs::create_dir_all(&long).unwrap();
+@@ -940,7 +945,7 @@ mod tests {
+         assert!(SocketAddr::from_pathname(directory.join("rpc.sock")).is_err());
+ 
+         let socket = socket_path(&directory).unwrap();
+-        assert!(socket.starts_with("/tmp"));
++        assert!(socket.starts_with(std::env::temp_dir()));
+         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+         drop(listener);
+         std::fs::remove_file(&socket).unwrap();
+diff --git a/crates/rpi-tools/src/lib.rs b/crates/rpi-tools/src/lib.rs
+index 6ec81cd4..1a5a0156 100644
+--- a/crates/rpi-tools/src/lib.rs
++++ b/crates/rpi-tools/src/lib.rs
+@@ -11,6 +11,52 @@
+ 
+ #![forbid(unsafe_code)]
+ 
++use std::path::PathBuf;
++
++/// True when running inside Termux on Android (`TERMUX_VERSION` is set and non-empty).
++pub fn is_termux() -> bool {
++    std::env::var_os("TERMUX_VERSION").is_some_and(|value| !value.is_empty())
++}
++
++/// Locate an executable on `PATH` without spawning a shell.
++pub fn find_on_path(name: &str) -> Option<PathBuf> {
++    let path = std::env::var_os("PATH")?;
++    std::env::split_paths(&path)
++        .map(|dir| dir.join(name))
++        .find(|candidate| candidate.is_file())
++}
++
++/// Resolve a POSIX shell for the current environment.
++///
++/// Prefers `$PREFIX/bin/bash` (Termux) and `$PREFIX/bin/sh`, then `$SHELL`,
++/// then `bash`/`sh` looked up on `PATH`. Never assumes `/bin/*` exists.
++pub fn resolve_posix_shell() -> Option<PathBuf> {
++    if let Some(prefix) = std::env::var_os("PREFIX") {
++        let prefix = PathBuf::from(prefix);
++        for name in ["bash", "sh"] {
++            let candidate = prefix.join("bin").join(name);
++            if candidate.is_file() {
++                return Some(candidate);
++            }
++        }
++    }
++    if let Some(shell) = std::env::var_os("SHELL") {
++        let shell = PathBuf::from(shell);
++        if shell.is_absolute() && shell.is_file() {
++            return Some(shell);
++        }
++    }
++    find_on_path("bash")
++        .or_else(|| find_on_path("sh"))
++        .and_then(|found| {
++            if found.is_absolute() {
++                Some(found)
++            } else {
++                std::env::current_dir().ok().map(|cwd| cwd.join(found))
++            }
++        })
++}
++
+ mod clixml;
+ pub mod env;
+ pub mod error;
+-- 
+2.47.3
+

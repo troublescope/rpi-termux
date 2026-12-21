@@ -1,0 +1,361 @@
+From d54cc34479fcb9a400dbda162377ef6671a3b49f Mon Sep 17 00:00:00 2001
+From: rpi-termux patch builder <rpi-termux@localhost>
+Date: Mon, 21 Dec 2026 12:18:07 +0000
+Subject: [PATCH] self-update: preserve upstream flags and use Termux assets
+
+
+diff --git a/crates/rpi-cli/src/updates.rs b/crates/rpi-cli/src/updates.rs
+index 9ae8a315..34746cb4 100644
+--- a/crates/rpi-cli/src/updates.rs
++++ b/crates/rpi-cli/src/updates.rs
+@@ -914,6 +914,13 @@ fn reclaim_self_update_artifacts() {
+ /// Download a verified CLI release by default; --build explicitly selects Cargo.
+ /// Both paths use the same staging validation and transactional replacement.
+ pub fn run_self_update(args: &[String]) -> i32 {
++    if rpi_tools::is_termux() {
++        return run_termux_update(args);
++    }
++    run_upstream_self_update(args)
++}
++
++fn run_upstream_self_update(args: &[String]) -> i32 {
+     let offline = crate::args::normalize_offline_mode(args);
+     let args = crate::args::without_offline_flag(args);
+     let (force, build, channel, cdn_base) = match parse_self_update_args(&args) {
+@@ -1086,6 +1093,314 @@ pub fn run_self_update(args: &[String]) -> i32 {
+     code
+ }
+ 
++
++
++const TERMUX_DEFAULT_UPDATE_REPO: &str = match option_env!("RPI_UPDATE_REPO") {
++    Some(repo) if !repo.is_empty() => repo,
++    _ => "troublescope/rpi-termux",
++};
++
++#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
++struct TermuxVersion {
++    upstream: semver::Version,
++    build: u64,
++}
++
++fn parse_termux_version(tag: &str) -> Result<TermuxVersion, String> {
++    let version = tag.trim_start_matches('v');
++    let (upstream, build) = version
++        .rsplit_once("-termux.")
++        .ok_or_else(|| format!("invalid Termux release version: {tag}"))?;
++    let upstream = semver::Version::parse(upstream)
++        .map_err(|_| format!("invalid upstream semver in release tag: {tag}"))?;
++    let build = build
++        .parse::<u64>()
++        .map_err(|_| format!("invalid Termux build number in release tag: {tag}"))?;
++    Ok(TermuxVersion { upstream, build })
++}
++
++fn current_termux_version() -> Result<TermuxVersion, String> {
++    if let Ok(version) = parse_termux_version(crate::VERSION) {
++        return Ok(version);
++    }
++    let upstream = semver::Version::parse(crate::VERSION)
++        .map_err(|_| format!("invalid current version: {}", crate::VERSION))?;
++    Ok(TermuxVersion { upstream, build: 0 })
++}
++
++/// Termux uses the same `rpi update` command and its existing flags, but the
++/// release transport is the Android archive published by this repository.
++fn run_termux_update(args: &[String]) -> i32 {
++    let mut requested = "latest".to_owned();
++    let mut check_only = false;
++    let mut force = false;
++    let mut cdn = None;
++    let mut i = 0;
++    while i < args.len() {
++        match args[i].as_str() {
++            "--help" | "-h" => {
++                println!("Usage: rpi update [preview] [--check] [--version <tag>] [--rollback] [--force] [--offline] [--build] [--cdn <URL>]");
++                return 0;
++            }
++            "--check" => check_only = true,
++            "--rollback" => requested = "rollback".into(),
++            "--force" | "-f" | "--build" => force = true,
++            "--offline" => {
++                eprintln!("error: rpi update cannot contact GitHub in offline mode; retry without --offline");
++                return 1;
++            }
++            "preview" => {}
++            "--version" => {
++                i += 1;
++                let Some(value) = args.get(i).filter(|value| !value.starts_with('-')) else {
++                    eprintln!("error: --version requires a Termux release tag");
++                    return 2;
++                };
++                requested = value.clone();
++            }
++            "--cdn" => {
++                i += 1;
++                let Some(value) = args.get(i).filter(|value| !value.starts_with('-')) else {
++                    eprintln!("error: --cdn requires a value");
++                    return 2;
++                };
++                match reqwest::Url::parse(value) {
++                    Ok(url) if url.scheme() == "https" && url.host_str().is_some() => {
++                        cdn = Some(value.clone())
++                    }
++                    _ => {
++                        eprintln!("error: --cdn requires an HTTPS URL");
++                        return 2;
++                    }
++                }
++            }
++            _ => {
++                eprintln!("error: unknown rpi update option `{}`", args[i]);
++                return 2;
++            }
++        }
++        i += 1;
++    }
++    if requested == "rollback" {
++        return match rollback_termux_binary() {
++            Ok(()) => {
++                println!("restored rpi.bak");
++                0
++            }
++            Err(error) => {
++                eprintln!("error: {error}");
++                1
++            }
++        };
++    }
++    match update_termux_binary(&requested, check_only, force, cdn.as_deref()) {
++        Ok(Some(version)) if check_only => {
++            println!("rpi {} -> {version} is available", crate::VERSION);
++            10
++        }
++        Ok(Some(version)) => {
++            println!("updated rpi {} -> {version}", crate::VERSION);
++            0
++        }
++        Ok(None) => {
++            println!("rpi is up to date ({})", crate::VERSION);
++            0
++        }
++        Err(error) => {
++            eprintln!("error: {error}");
++            1
++        }
++    }
++}
++
++fn update_termux_binary(
++    requested: &str,
++    check_only: bool,
++    force: bool,
++    cdn: Option<&str>,
++) -> Result<Option<String>, String> {
++    let repo = std::env::var("RPI_UPDATE_REPO")
++        .ok()
++        .filter(|value| !value.is_empty())
++        .unwrap_or_else(|| TERMUX_DEFAULT_UPDATE_REPO.into());
++    if repo.split('/').count() != 2 || repo.contains("..") {
++        return Err("RPI_UPDATE_REPO must be owner/repository".into());
++    }
++    let runtime = tokio::runtime::Builder::new_current_thread()
++        .enable_all()
++        .build()
++        .map_err(|e| e.to_string())?;
++    let (tag, archive, sums) = runtime.block_on(async {
++        let client = reqwest::Client::builder()
++            .user_agent(format!("rpi/{}", crate::VERSION))
++            .build()
++            .map_err(|e| e.to_string())?;
++        let token = std::env::var("GITHUB_TOKEN").ok().filter(|value| !value.is_empty());
++        let get = |url: String| {
++            let mut request = client.get(url);
++            if let Some(token) = &token {
++                request = request.bearer_auth(token);
++            }
++            request
++        };
++        let release_url = if requested == "latest" {
++            format!("https://api.github.com/repos/{repo}/releases/latest")
++        } else {
++            let tag = if requested.starts_with('v') {
++                requested.to_owned()
++            } else {
++                format!("v{requested}")
++            };
++            format!("https://api.github.com/repos/{repo}/releases/tags/{tag}")
++        };
++        let response = get(release_url)
++            .send()
++            .await
++            .map_err(|error| format!("could not reach GitHub releases: {error}"))?;
++        if response.status() == reqwest::StatusCode::FORBIDDEN
++            || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
++        {
++            return Err("GitHub API rate limit reached; set GITHUB_TOKEN and retry".into());
++        }
++        if !response.status().is_success() {
++            return Err(format!("GitHub release lookup returned {}", response.status()));
++        }
++        #[derive(Deserialize)]
++        struct Release {
++            tag_name: String,
++            assets: Vec<Asset>,
++        }
++        #[derive(Deserialize)]
++        struct Asset {
++            name: String,
++        }
++        let release: Release = response
++            .json()
++            .await
++            .map_err(|error| format!("invalid GitHub release response: {error}"))?;
++        let tag = if requested == "latest" {
++            release.tag_name
++        } else if requested.starts_with('v') {
++            requested.to_owned()
++        } else {
++            format!("v{requested}")
++        };
++        let latest = parse_termux_version(&tag)?;
++        let current = current_termux_version()?;
++        if check_only {
++            return Ok((tag, Vec::new(), String::new()));
++        }
++        if requested == "latest" && !force && latest <= current {
++            return Ok((tag, Vec::new(), String::new()));
++        }
++        let archive_name = format!("rpi-{tag}-aarch64-linux-android.tar.gz");
++        if !release.assets.iter().any(|asset| asset.name == archive_name)
++            || !release.assets.iter().any(|asset| asset.name == "SHA256SUMS")
++        {
++            return Err(format!("release {tag} is missing {archive_name} or SHA256SUMS"));
++        }
++        let github_base = format!("https://github.com/{repo}/releases/download/{tag}");
++        let base = cdn
++            .map(|value| format!("{}/rpi/releases/{tag}", value.trim_end_matches('/')))
++            .unwrap_or(github_base);
++        let archive = get(format!("{base}/{archive_name}"))
++            .send()
++            .await
++            .map_err(|error| format!("could not download release archive: {error}"))?
++            .error_for_status()
++            .map_err(|error| format!("could not download release archive: {error}"))?
++            .bytes()
++            .await
++            .map_err(|error| format!("could not read release archive: {error}"))?
++            .to_vec();
++        let sums = get(format!("{base}/SHA256SUMS"))
++            .send()
++            .await
++            .map_err(|error| format!("could not download SHA256SUMS: {error}"))?
++            .error_for_status()
++            .map_err(|error| format!("could not download SHA256SUMS: {error}"))?
++            .text()
++            .await
++            .map_err(|error| format!("could not read SHA256SUMS: {error}"))?;
++        Ok::<_, String>((tag, archive, sums))
++    })?;
++    if check_only {
++        let current = current_termux_version()?;
++        let latest = parse_termux_version(&tag)?;
++        return Ok((latest > current).then_some(tag.trim_start_matches('v').to_owned()));
++    }
++    if archive.is_empty() {
++        return Ok(None);
++    }
++    let archive_name = format!("rpi-{tag}-aarch64-linux-android.tar.gz");
++    verify_termux_checksum(&archive_name, &archive, &sums)?;
++    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive.as_slice()));
++    let mut binary = Vec::new();
++    use std::io::Read;
++    for entry in tar.entries().map_err(|error| format!("invalid release archive: {error}"))? {
++        let mut entry = entry.map_err(|error| error.to_string())?;
++        if entry.path().map_err(|error| error.to_string())?.as_ref() == Path::new("rpi") {
++            entry.read_to_end(&mut binary).map_err(|error| error.to_string())?;
++            break;
++        }
++    }
++    if binary.is_empty() {
++        return Err("release archive did not contain rpi".into());
++    }
++    let exe = std::env::current_exe().map_err(|error| format!("cannot locate running binary: {error}"))?;
++    replace_termux_binary(&exe, &binary)?;
++    Ok(Some(tag.trim_start_matches('v').to_owned()))
++}
++
++fn verify_termux_checksum(name: &str, archive: &[u8], sums: &str) -> Result<(), String> {
++    use sha2::{Digest, Sha256};
++    let expected = sums
++        .lines()
++        .find_map(|line| {
++            let mut fields = line.split_whitespace();
++            let hash = fields.next()?;
++            let file = fields.next()?.trim_start_matches('*');
++            (file == name).then_some(hash)
++        })
++        .ok_or_else(|| format!("SHA256SUMS has no entry for {name}"))?;
++    let actual = format!("{:x}", Sha256::digest(archive));
++    if actual != expected {
++        return Err(format!("checksum mismatch for {name}; current binary was left untouched"));
++    }
++    Ok(())
++}
++
++fn replace_termux_binary(exe: &Path, binary: &[u8]) -> Result<(), String> {
++    let dir = exe.parent().ok_or("running binary has no parent directory")?;
++    let staged = dir.join(format!(".rpi-update-{}", std::process::id()));
++    let backup = dir.join("rpi.bak");
++    std::fs::write(&staged, binary)
++        .map_err(|error| format!("cannot write update in {}: {error}", dir.display()))?;
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
++            .map_err(|error| error.to_string())?;
++    }
++    std::fs::copy(exe, &backup)
++        .map_err(|error| format!("cannot create rollback backup {}: {error}", backup.display()))?;
++    std::fs::rename(&staged, exe).map_err(|error| {
++        let _ = std::fs::remove_file(&staged);
++        format!("cannot replace {}: {error}", exe.display())
++    })
++}
++
++fn rollback_termux_binary() -> Result<(), String> {
++    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
++    let backup = exe
++        .parent()
++        .ok_or("running binary has no parent directory")?
++        .join("rpi.bak");
++    std::fs::metadata(&backup)
++        .map_err(|error| format!("rollback backup {} is unavailable: {error}", backup.display()))?;
++    std::fs::rename(backup, exe).map_err(|error| format!("could not restore rpi.bak: {error}"))
++}
++
+ fn pending_staged_version(channel: UpdateChannel) -> Option<semver::Version> {
+     let agent_dir = crate::config::agent_dir().ok()?;
+     let update_root = agent_dir.join("self-update");
+diff --git a/crates/rpi-plugin-sdk/src/lib.rs b/crates/rpi-plugin-sdk/src/lib.rs
+index 2ba64890..f90e497e 100644
+--- a/crates/rpi-plugin-sdk/src/lib.rs
++++ b/crates/rpi-plugin-sdk/src/lib.rs
+@@ -752,9 +752,12 @@ pub const HOST_NAME: &str = "rpi";
+ /// A preview build sets `RPI_BUILD_VERSION` so the executable and plugin
+ /// bridge report the full prerelease version without changing the checked-in
+ /// Cargo workspace version. Empty values are ignored for normal builds.
+-pub const HOST_VERSION: &str = match option_env!("RPI_BUILD_VERSION") {
++pub const HOST_VERSION: &str = match option_env!("RPI_BUILD_TAG") {
+     Some(version) if !version.is_empty() => version,
+-    _ => env!("CARGO_PKG_VERSION"),
++    _ => match option_env!("RPI_BUILD_VERSION") {
++        Some(version) if !version.is_empty() => version,
++        _ => env!("CARGO_PKG_VERSION"),
++    },
+ };
+ 
+ /// Environment variable carrying the id of the session this process serves.
+-- 
+2.47.3
+
