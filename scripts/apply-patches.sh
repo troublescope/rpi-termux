@@ -9,7 +9,7 @@ if [[ -e "$BUILD" ]]; then
 fi
 trap 'status=$?; if (( status != 0 )); then git -C "$BUILD" am --abort >/dev/null 2>&1 || true; fi; exit "$status"' EXIT
 mkdir -p "$BUILD"
-git clone --quiet https://github.com/bigfish1913/pi-rust "$BUILD"
+git clone --filter=blob:none --quiet https://github.com/bigfish1913/pi-rust "$BUILD"
 git -C "$BUILD" checkout --quiet --detach "$REF"
 git -C "$BUILD" config user.name 'rpi-termux patch application'
 git -C "$BUILD" config user.email 'rpi-termux@localhost'

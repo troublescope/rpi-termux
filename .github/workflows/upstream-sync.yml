@@ -30,9 +30,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  detect:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.detect.outputs.mode }}
+      ref: ${{ steps.detect.outputs.ref }}
+      sha: ${{ steps.detect.outputs.sha }}
+      last: ${{ steps.detect.outputs.last }}
+      skip: ${{ steps.detect.outputs.skip }}
     env:
       GH_TOKEN: ${{ github.token }}
       UPSTREAM_REPO: bigfish1913/pi-rust
@@ -40,12 +46,7 @@ jobs:
       - name: Checkout patch repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
+          fetch-depth: 1
 
       - name: Detect upstream ref
         id: detect
@@ -80,20 +81,33 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "mode=$mode ref=$ref sha=$sha last=$last skip=$skip"
 
+  verify:
+    needs: detect
+    if: needs.detect.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_REPO: bigfish1913/pi-rust
+    steps:
+      - name: Checkout patch repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Apply patch series
         id: apply
-        if: steps.detect.outputs.skip != 'true'
         shell: bash
         run: |
           set -o pipefail
-          ./scripts/apply-patches.sh '${{ steps.detect.outputs.ref }}' 2>&1 | tee apply.log
+          ./scripts/apply-patches.sh '${{ needs.detect.outputs.ref }}' 2>&1 | tee apply.log
 
       - name: Report patch conflict
         if: steps.apply.outcome == 'failure'
         shell: bash
         run: |
           {
-            echo "Patch conflict with upstream ${{ steps.detect.outputs.ref }}"
+            echo "Patch conflict with upstream ${{ needs.detect.outputs.ref }}"
             echo
             echo 'Failing patch and conflicting files are in the apply log:'
             echo
@@ -101,19 +115,22 @@ jobs:
             cat apply.log
             echo '```'
           } > issue.md
-          ./scripts/report-failure.sh "Patch conflict with upstream ${{ steps.detect.outputs.ref }}" issue.md
+          ./scripts/report-failure.sh "Patch conflict with upstream ${{ needs.detect.outputs.ref }}" issue.md
           exit 1
 
-      - name: Restore Rust cache
-        if: steps.detect.outputs.skip != 'true'
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust check cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: build -> target
-          key: termux-${{ steps.detect.outputs.sha }}
+          shared-key: check
+          key: ${{ needs.detect.outputs.sha }}
+          save-if: ${{ needs.detect.outputs.skip != 'true' }}
 
       - name: Cargo check
         id: check
-        if: steps.detect.outputs.skip != 'true'
         shell: bash
         run: |
           set -o pipefail
@@ -124,18 +141,17 @@ jobs:
         shell: bash
         run: |
           {
-            echo "Termux sync verification failed for upstream ${{ steps.detect.outputs.ref }}"
+            echo "Termux sync verification failed for upstream ${{ needs.detect.outputs.ref }}"
             echo
             echo '```text'
             cat check.log
             echo '```'
           } > issue.md
-          ./scripts/report-failure.sh "Termux sync verification failed for upstream ${{ steps.detect.outputs.ref }}" issue.md
+          ./scripts/report-failure.sh "Termux sync verification failed for upstream ${{ needs.detect.outputs.ref }}" issue.md
           exit 1
 
       - name: Cargo test
         id: test
-        if: steps.detect.outputs.skip != 'true'
         shell: bash
         run: |
           set -o pipefail
@@ -146,23 +162,84 @@ jobs:
         shell: bash
         run: |
           {
-            echo "Termux sync tests failed for upstream ${{ steps.detect.outputs.ref }}"
+            echo "Termux sync tests failed for upstream ${{ needs.detect.outputs.ref }}"
             echo
             echo '```text'
             cat test.log
             echo '```'
           } > issue.md
-          ./scripts/report-failure.sh "Termux sync tests failed for upstream ${{ steps.detect.outputs.ref }}" issue.md
+          ./scripts/report-failure.sh "Termux sync tests failed for upstream ${{ needs.detect.outputs.ref }}" issue.md
           exit 1
 
-      - name: Compute release tag
-        id: release
-        if: steps.detect.outputs.skip != 'true'
+  android:
+    needs: [detect, verify]
+    if: needs.detect.outputs.skip != 'true' && needs.verify.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_REPO: bigfish1913/pi-rust
+    steps:
+      - name: Checkout patch repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Apply patch series
+        id: apply
+        shell: bash
+        run: |
+          set -o pipefail
+          ./scripts/apply-patches.sh '${{ needs.detect.outputs.ref }}' 2>&1 | tee apply.log
+
+      - name: Report patch conflict
+        if: steps.apply.outcome == 'failure'
+        shell: bash
+        run: |
+          {
+            echo "Patch conflict with upstream ${{ needs.detect.outputs.ref }}"
+            echo
+            echo 'Failing patch and conflicting files are in the apply log:'
+            echo
+            echo '```text'
+            cat apply.log
+            echo '```'
+          } > issue.md
+          ./scripts/report-failure.sh "Patch conflict with upstream ${{ needs.detect.outputs.ref }}" issue.md
+          exit 1
+
+      - name: Install Rust and Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Set runner Android NDK
         shell: bash
         run: |
           set -Eeuo pipefail
-          ref='${{ steps.detect.outputs.ref }}'
-          if [[ '${{ steps.detect.outputs.mode }}' == tags && "$ref" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+          [[ -d "${ANDROID_NDK_LATEST_HOME:-}" ]] || { echo 'ANDROID_NDK_LATEST_HOME is missing' >&2; exit 1; }
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+
+      - name: Restore Rust Android cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: build -> target
+          shared-key: android-arm64
+          key: ${{ needs.detect.outputs.sha }}
+          save-if: ${{ needs.detect.outputs.skip != 'true' }}
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Compute release tag
+        id: release
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ref='${{ needs.detect.outputs.ref }}'
+          if [[ '${{ needs.detect.outputs.mode }}' == tags && "$ref" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
             upstream_version=${BASH_REMATCH[1]}
           else
             upstream_version=$(cargo metadata --no-deps --format-version 1 --manifest-path build/Cargo.toml | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "rpi-cli"))')
@@ -183,12 +260,7 @@ jobs:
             echo "tag=$tag"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Install cargo-ndk
-        if: steps.detect.outputs.skip != 'true'
-        run: cargo install cargo-ndk --locked
-
       - name: Build Android aarch64 binary
-        if: steps.detect.outputs.skip != 'true'
         working-directory: build
         env:
           RPI_UPDATE_REPO: ${{ github.repository }}
@@ -196,7 +268,6 @@ jobs:
         run: cargo ndk -t arm64-v8a build --release --locked
 
       - name: Validate and package release
-        if: steps.detect.outputs.skip != 'true'
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -239,17 +310,16 @@ jobs:
           rm -rf "$debroot"
           printf '%s\n' 'Applied patches:' > "$dist/release-notes.md"
           for patch in patches/*.patch; do printf '%s\n' "- $(basename "$patch")" >> "$dist/release-notes.md"; done
-          printf '\nUpstream commits since the last built ref (%s):\n' '${{ steps.detect.outputs.last }}' >> "$dist/release-notes.md"
-          if [[ -n '${{ steps.detect.outputs.last }}' ]]; then
-            git -C build log --oneline '${{ steps.detect.outputs.last }}..${{ steps.detect.outputs.ref }}' >> "$dist/release-notes.md"
+          printf '\nUpstream commits since the last built ref (%s):\n' '${{ needs.detect.outputs.last }}' >> "$dist/release-notes.md"
+          if [[ -n '${{ needs.detect.outputs.last }}' ]]; then
+            git -C build log --oneline '${{ needs.detect.outputs.last }}..${{ needs.detect.outputs.ref }}' >> "$dist/release-notes.md"
           else
-            git -C build log -1 --oneline '${{ steps.detect.outputs.ref }}' >> "$dist/release-notes.md"
+            git -C build log -1 --oneline '${{ needs.detect.outputs.ref }}' >> "$dist/release-notes.md"
           fi
           printf '%s\n' "$tag" > "$dist/release-tag"
 
       - name: Create draft release with exactly three assets
         id: publish
-        if: steps.detect.outputs.skip != 'true'
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -276,7 +346,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           sha=$(gh api "repos/${GITHUB_REPOSITORY}/contents/UPSTREAM_VERSION" --jq .sha)
-          content=$(printf '%s\n' '${{ steps.detect.outputs.ref }}' | base64 -w0)
+          content=$(printf '%s\n' '${{ needs.detect.outputs.ref }}' | base64 -w0)
           gh api -X PUT "repos/${GITHUB_REPOSITORY}/contents/UPSTREAM_VERSION" \
-            -f message="release: track upstream ${{ steps.detect.outputs.ref }}" \
+            -f message="release: track upstream ${{ needs.detect.outputs.ref }}" \
             -f content="$content" -f sha="$sha" -f branch=main >/dev/null
