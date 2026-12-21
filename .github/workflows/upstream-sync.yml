@@ -268,14 +268,60 @@ jobs:
         run: cargo ndk -t arm64-v8a build --release --locked
 
       - name: Validate and package release
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.release.outputs.upstream_version }}-termux.${{ steps.release.outputs.build_number }}
+          UPSTREAM_PREV: ${{ needs.detect.outputs.last }}
+          UPSTREAM_REF: ${{ needs.detect.outputs.ref }}
+          UPSTREAM_MODE: ${{ needs.detect.outputs.mode }}
         shell: bash
         run: |
           set -Eeuo pipefail
-          tag='${{ steps.release.outputs.tag }}'
-          version='${{ steps.release.outputs.upstream_version }}-termux.${{ steps.release.outputs.build_number }}'
+          tag=${RELEASE_TAG:-}
+          version=${RELEASE_VERSION:-}
+          prev=${UPSTREAM_PREV:-}
+          upstream_ref=${UPSTREAM_REF:-}
+          upstream_mode=${UPSTREAM_MODE:-tags}
+          upstream_repo=${UPSTREAM_REPO:-bigfish1913/pi-rust}
+          [[ -n "$tag" && -n "$version" && -n "$upstream_ref" ]] || {
+            echo 'missing release or upstream ref outputs' >&2
+            exit 1
+          }
+          upstream_tag="$upstream_ref"
+          if [[ "$upstream_mode" == commits ]]; then
+            upstream_tag=$(git -C build describe --tags --abbrev=0 "$upstream_ref" 2>/dev/null || true)
+          fi
+          {
+            echo '::group::Release note refs'
+            echo "tag=$tag"
+            echo "prev=$prev"
+            echo "upstream_tag=$upstream_tag"
+            echo "UPSTREAM_REPO=$upstream_repo"
+            echo '::endgroup::'
+          }
+          git -C build fetch --tags --force --quiet origin
+          if [[ "$(git -C build rev-parse --is-shallow-repository)" == true ]]; then
+            git -C build fetch --unshallow --tags --force --quiet origin
+          fi
+          if [[ "$upstream_mode" == tags ]] && ! git -C build rev-parse -q --verify "refs/tags/$upstream_tag" >/dev/null; then
+            echo "missing upstream tag ref: refs/tags/$upstream_tag in $upstream_repo" >&2
+            exit 1
+          fi
+          if ! git -C build rev-parse -q --verify "$upstream_ref^{commit}" >/dev/null; then
+            echo "missing upstream commit ref: $upstream_ref in $upstream_repo" >&2
+            exit 1
+          fi
           binary=build/target/aarch64-linux-android/release/rpi
           [[ -f "$binary" ]] || { echo "missing $binary" >&2; exit 1; }
-          strip_tool=$(command -v aarch64-linux-android-strip || command -v llvm-strip)
+          ndk_bin="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          strip_tool=$(command -v aarch64-linux-android-strip || command -v llvm-strip || true)
+          if [[ -z "$strip_tool" && -x "$ndk_bin/llvm-strip" ]]; then
+            strip_tool="$ndk_bin/llvm-strip"
+          fi
+          if [[ -z "$strip_tool" ]]; then
+            echo "could not find llvm-strip on PATH or under Android NDK: $ndk_bin" >&2
+            exit 1
+          fi
           "$strip_tool" "$binary"
           file "$binary" | grep -E 'ELF 64-bit.*ARM aarch64' >/dev/null
           needed=$(readelf -d "$binary" | sed -n 's/.*Shared library: \[\([^]]*\)\].*/\1/p')
@@ -310,11 +356,23 @@ jobs:
           rm -rf "$debroot"
           printf '%s\n' 'Applied patches:' > "$dist/release-notes.md"
           for patch in patches/*.patch; do printf '%s\n' "- $(basename "$patch")" >> "$dist/release-notes.md"; done
-          printf '\nUpstream commits since the last built ref (%s):\n' '${{ needs.detect.outputs.last }}' >> "$dist/release-notes.md"
-          if [[ -n '${{ needs.detect.outputs.last }}' ]]; then
-            git -C build log --oneline '${{ needs.detect.outputs.last }}..${{ needs.detect.outputs.ref }}' >> "$dist/release-notes.md"
+          printf '\nUpstream commits since the last built ref (%s):\n' "$prev" >> "$dist/release-notes.md"
+          range_start=
+          if [[ -n "$prev" ]]; then
+            if git -C build rev-parse -q --verify "refs/tags/$prev^{commit}" >/dev/null; then
+              range_start="refs/tags/$prev"
+            elif git -C build rev-parse -q --verify "$prev^{commit}" >/dev/null; then
+              range_start="$prev"
+            fi
+          fi
+          range_end="$upstream_ref"
+          if [[ -n "$upstream_tag" ]] && git -C build rev-parse -q --verify "refs/tags/$upstream_tag^{commit}" >/dev/null; then
+            range_end="refs/tags/$upstream_tag"
+          fi
+          if [[ -n "$range_start" ]]; then
+            git -C build log --oneline "$range_start..$range_end" >> "$dist/release-notes.md"
           else
-            git -C build log -1 --oneline '${{ needs.detect.outputs.ref }}' >> "$dist/release-notes.md"
+            git -C build log -1 --oneline "$range_end" >> "$dist/release-notes.md"
           fi
           printf '%s\n' "$tag" > "$dist/release-tag"
 

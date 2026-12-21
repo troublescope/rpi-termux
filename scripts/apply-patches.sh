@@ -7,9 +7,17 @@ if [[ -e "$BUILD" ]]; then
   echo "apply-patches: $BUILD already exists; move it aside before applying" >&2
   exit 2
 fi
-trap 'status=$?; if (( status != 0 )); then git -C "$BUILD" am --abort >/dev/null 2>&1 || true; fi; exit "$status"' EXIT
+cleanup_on_exit() {
+  local status=$?
+  if (( status != 0 )); then
+    git -C "$BUILD" am --abort >/dev/null 2>&1 || true
+  fi
+  exit "$status"
+}
+trap cleanup_on_exit EXIT
 mkdir -p "$BUILD"
 git clone --filter=blob:none --quiet https://github.com/bigfish1913/pi-rust "$BUILD"
+git -C "$BUILD" fetch --tags --force --quiet origin
 git -C "$BUILD" checkout --quiet --detach "$REF"
 git -C "$BUILD" config user.name 'rpi-termux patch application'
 git -C "$BUILD" config user.email 'rpi-termux@localhost'
