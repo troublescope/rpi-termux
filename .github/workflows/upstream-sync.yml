@@ -1,0 +1,282 @@
+name: Upstream sync and Termux release
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Upstream tag, branch, or commit (blank uses UPSTREAM_MODE)'
+        required: false
+        type: string
+      force:
+        description: 'Run even when the upstream ref is unchanged'
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches: [main]
+    paths:
+      - 'patches/**'
+      - 'overlay/**'
+      - 'scripts/**'
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_REPO: bigfish1913/pi-rust
+    steps:
+      - name: Checkout patch repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Detect upstream ref
+        id: detect
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mode='${{ vars.UPSTREAM_MODE }}'
+          [[ "$mode" == tags || "$mode" == commits ]] || mode=tags
+          requested='${{ inputs.upstream_ref }}'
+          if [[ -n "$requested" ]]; then
+            ref=$requested
+          elif [[ "$mode" == tags ]]; then
+            ref=$(gh api "repos/$UPSTREAM_REPO/releases/latest" --jq .tag_name)
+          else
+            ref=$(gh api "repos/$UPSTREAM_REPO/commits/main" --jq .sha)
+          fi
+          sha=$(gh api "repos/$UPSTREAM_REPO/commits/$ref" --jq .sha)
+          last=$(tr -d '\r\n' < UPSTREAM_VERSION)
+          forced='${{ inputs.force }}'
+          patch_change=false
+          [[ '${{ github.event_name }}' == push ]] && patch_change=true
+          skip=false
+          if [[ -n "$last" && "$last" == "$ref" && "$forced" != true && "$patch_change" != true ]]; then
+            skip=true
+          fi
+          {
+            echo "mode=$mode"
+            echo "ref=$ref"
+            echo "sha=$sha"
+            echo "last=$last"
+            echo "skip=$skip"
+          } >> "$GITHUB_OUTPUT"
+          echo "mode=$mode ref=$ref sha=$sha last=$last skip=$skip"
+
+      - name: Apply patch series
+        id: apply
+        if: steps.detect.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          ./scripts/apply-patches.sh '${{ steps.detect.outputs.ref }}' 2>&1 | tee apply.log
+
+      - name: Report patch conflict
+        if: steps.apply.outcome == 'failure'
+        shell: bash
+        run: |
+          {
+            echo "Patch conflict with upstream ${{ steps.detect.outputs.ref }}"
+            echo
+            echo 'Failing patch and conflicting files are in the apply log:'
+            echo
+            echo '```text'
+            cat apply.log
+            echo '```'
+          } > issue.md
+          ./scripts/report-failure.sh "Patch conflict with upstream ${{ steps.detect.outputs.ref }}" issue.md
+          exit 1
+
+      - name: Restore Rust cache
+        if: steps.detect.outputs.skip != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: build -> target
+          key: termux-${{ steps.detect.outputs.sha }}
+
+      - name: Cargo check
+        id: check
+        if: steps.detect.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo check --workspace --locked --manifest-path build/Cargo.toml 2>&1 | tee check.log
+
+      - name: Report check failure
+        if: steps.check.outcome == 'failure'
+        shell: bash
+        run: |
+          {
+            echo "Termux sync verification failed for upstream ${{ steps.detect.outputs.ref }}"
+            echo
+            echo '```text'
+            cat check.log
+            echo '```'
+          } > issue.md
+          ./scripts/report-failure.sh "Termux sync verification failed for upstream ${{ steps.detect.outputs.ref }}" issue.md
+          exit 1
+
+      - name: Cargo test
+        id: test
+        if: steps.detect.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked --manifest-path build/Cargo.toml 2>&1 | tee test.log
+
+      - name: Report test failure
+        if: steps.test.outcome == 'failure'
+        shell: bash
+        run: |
+          {
+            echo "Termux sync tests failed for upstream ${{ steps.detect.outputs.ref }}"
+            echo
+            echo '```text'
+            cat test.log
+            echo '```'
+          } > issue.md
+          ./scripts/report-failure.sh "Termux sync tests failed for upstream ${{ steps.detect.outputs.ref }}" issue.md
+          exit 1
+
+      - name: Compute release tag
+        id: release
+        if: steps.detect.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ref='${{ steps.detect.outputs.ref }}'
+          if [[ '${{ steps.detect.outputs.mode }}' == tags && "$ref" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            upstream_version=${BASH_REMATCH[1]}
+          else
+            upstream_version=$(cargo metadata --no-deps --format-version 1 --manifest-path build/Cargo.toml | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "rpi-cli"))')
+          fi
+          releases=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name' || true)
+          next=$(python3 - "$upstream_version" "$releases" <<'PY'
+          import re, sys
+          version = re.escape(sys.argv[1])
+          pattern = re.compile(r'^v' + version + r'-termux\.(\d+)$')
+          numbers = [int(m.group(1)) for tag in sys.argv[2].splitlines() if (m := pattern.match(tag))]
+          print(max(numbers, default=0) + 1)
+          PY
+          )
+          tag="v${upstream_version}-termux.${next}"
+          {
+            echo "upstream_version=$upstream_version"
+            echo "build_number=$next"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install cargo-ndk
+        if: steps.detect.outputs.skip != 'true'
+        run: cargo install cargo-ndk --locked
+
+      - name: Build Android aarch64 binary
+        if: steps.detect.outputs.skip != 'true'
+        working-directory: build
+        env:
+          RPI_UPDATE_REPO: ${{ github.repository }}
+          RPI_BUILD_TAG: ${{ steps.release.outputs.tag }}
+        run: cargo ndk -t arm64-v8a build --release --locked
+
+      - name: Validate and package release
+        if: steps.detect.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          tag='${{ steps.release.outputs.tag }}'
+          version='${{ steps.release.outputs.upstream_version }}-termux.${{ steps.release.outputs.build_number }}'
+          binary=build/target/aarch64-linux-android/release/rpi
+          [[ -f "$binary" ]] || { echo "missing $binary" >&2; exit 1; }
+          strip_tool=$(command -v aarch64-linux-android-strip || command -v llvm-strip)
+          "$strip_tool" "$binary"
+          file "$binary" | grep -E 'ELF 64-bit.*ARM aarch64' >/dev/null
+          needed=$(readelf -d "$binary" | sed -n 's/.*Shared library: \[\([^]]*\)\].*/\1/p')
+          while IFS= read -r lib; do
+            case "$lib" in
+              ''|libc.so|libdl.so|libm.so|liblog.so|libandroid.so|libz.so|libgcc.so|libc++_shared.so) ;;
+              *) echo "unexpected non-Android NEEDED library: $lib" >&2; exit 1 ;;
+            esac
+          done <<< "$needed"
+          dist=build/dist
+          mkdir -p "$dist"
+          archive="$dist/rpi-${tag}-aarch64-linux-android.tar.gz"
+          tar -C "$(dirname "$binary")" -czf "$archive" rpi
+          debroot="$dist/deb-root"
+          mkdir -p "$debroot/data/data/com.termux/files/usr/bin"
+          install -m 755 "$binary" "$debroot/data/data/com.termux/files/usr/bin/rpi"
+          mkdir -p "$debroot/DEBIAN"
+          cat > "$debroot/DEBIAN/control" <<CONTROL
+          Package: rpi
+          Version: $version
+          Section: utils
+          Priority: optional
+          Architecture: arm64
+          Maintainer: troublescope
+          Description: rpi CLI for aarch64 Termux on Android
+          CONTROL
+          deb="${dist}/rpi_${version}_aarch64.deb"
+          dpkg-deb --build "$debroot" "$deb" >/dev/null
+          dpkg-deb -I "$deb"
+          dpkg-deb -c "$deb" | grep -F '/data/data/com.termux/files/usr/bin/rpi'
+          (cd "$dist" && sha256sum "$(basename "$archive")" "$(basename "$deb")" > SHA256SUMS)
+          rm -rf "$debroot"
+          printf '%s\n' 'Applied patches:' > "$dist/release-notes.md"
+          for patch in patches/*.patch; do printf '%s\n' "- $(basename "$patch")" >> "$dist/release-notes.md"; done
+          printf '\nUpstream commits since the last built ref (%s):\n' '${{ steps.detect.outputs.last }}' >> "$dist/release-notes.md"
+          if [[ -n '${{ steps.detect.outputs.last }}' ]]; then
+            git -C build log --oneline '${{ steps.detect.outputs.last }}..${{ steps.detect.outputs.ref }}' >> "$dist/release-notes.md"
+          else
+            git -C build log -1 --oneline '${{ steps.detect.outputs.ref }}' >> "$dist/release-notes.md"
+          fi
+          printf '%s\n' "$tag" > "$dist/release-tag"
+
+      - name: Create draft release with exactly three assets
+        id: publish
+        if: steps.detect.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          tag=$(cat build/dist/release-tag)
+          existing=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$tag" 2>/dev/null || true)
+          if [[ -n "$existing" ]] && [[ $(jq -r .draft <<<"$existing") == true ]]; then
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
+          elif [[ -n "$existing" ]]; then
+            echo "release $tag already exists and is published" >&2
+            exit 1
+          fi
+          mapfile -t assets < <(find build/dist -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name SHA256SUMS \) -print | sort)
+          [[ ${#assets[@]} -eq 3 ]] || { echo "expected exactly three assets" >&2; exit 1; }
+          gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "$tag" --notes-file build/dist/release-notes.md
+          names=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$tag" --jq '.assets[].name' | sort)
+          expected=$(printf '%s\n' "${assets[@]##*/}" | sort)
+          [[ "$names" == "$expected" ]] || { echo 'release asset set mismatch' >&2; diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$names") || true; exit 1; }
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Advance UPSTREAM_VERSION through the GitHub API
+        if: steps.publish.outcome == 'success'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sha=$(gh api "repos/${GITHUB_REPOSITORY}/contents/UPSTREAM_VERSION" --jq .sha)
+          content=$(printf '%s\n' '${{ steps.detect.outputs.ref }}' | base64 -w0)
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/contents/UPSTREAM_VERSION" \
+            -f message="release: track upstream ${{ steps.detect.outputs.ref }}" \
+            -f content="$content" -f sha="$sha" -f branch=main >/dev/null
