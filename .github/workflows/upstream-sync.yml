@@ -382,12 +382,13 @@ jobs:
         run: |
           set -Eeuo pipefail
           tag=$(cat build/dist/release-tag)
-          existing=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$tag" 2>/dev/null || true)
-          if [[ -n "$existing" ]] && [[ $(jq -r .draft <<<"$existing") == true ]]; then
-            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
-          elif [[ -n "$existing" ]]; then
-            echo "release $tag already exists and is published" >&2
-            exit 1
+          if existing=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$tag" 2>/dev/null); then
+            if [[ $(jq -r .draft <<<"$existing") == true ]]; then
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
+            else
+              echo "release $tag already exists and is published" >&2
+              exit 1
+            fi
           fi
           mapfile -t assets < <(find build/dist -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name SHA256SUMS \) -print | sort)
           [[ ${#assets[@]} -eq 3 ]] || { echo "expected exactly three assets" >&2; exit 1; }
