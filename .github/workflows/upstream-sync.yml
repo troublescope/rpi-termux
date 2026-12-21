@@ -26,7 +26,7 @@ permissions:
   issues: write
 
 concurrency:
-  group: upstream-sync
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -176,6 +176,8 @@ jobs:
     if: needs.detect.outputs.skip != 'true' && needs.verify.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       UPSTREAM_REPO: bigfish1913/pi-rust
@@ -382,9 +384,16 @@ jobs:
         run: |
           set -Eeuo pipefail
           tag=$(cat build/dist/release-tag)
-          if existing=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$tag" 2>/dev/null); then
+          [[ -n "$tag" ]] || { echo 'release tag is empty' >&2; exit 1; }
+          find_release() {
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[]' |
+              jq -cs --arg tag "$tag" '[.[] | select(.tag_name == $tag) | {id, draft}] | first // empty'
+          }
+          existing=$(find_release || true)
+          if [[ -n "$existing" ]]; then
             if [[ $(jq -r .draft <<<"$existing") == true ]]; then
-              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
+              release_id=$(jq -r .id <<<"$existing")
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/$release_id"
             else
               echo "release $tag already exists and is published" >&2
               exit 1
@@ -392,11 +401,41 @@ jobs:
           fi
           mapfile -t assets < <(find build/dist -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name SHA256SUMS \) -print | sort)
           [[ ${#assets[@]} -eq 3 ]] || { echo "expected exactly three assets" >&2; exit 1; }
+          created_release_id=
+          cleanup_done=false
+          cleanup_created_draft() {
+            if [[ "$cleanup_done" == true ]]; then
+              return 0
+            fi
+            cleanup_done=true
+            if [[ -z "${created_release_id:-}" ]]; then
+              pending=$(find_release || true)
+              if [[ -n "$pending" ]]; then
+                created_release_id=$(jq -r .id <<<"$pending")
+              fi
+            fi
+            if [[ -z "${created_release_id:-}" ]]; then
+              return 0
+            fi
+            current=$(gh api "repos/${GITHUB_REPOSITORY}/releases/$created_release_id" 2>/dev/null || true)
+            if [[ -n "$current" ]] && jq -e '.draft == true' >/dev/null <<<"$current"; then
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/$created_release_id" >/dev/null || \
+                echo "could not delete failed draft release $created_release_id" >&2
+            fi
+          }
+          trap cleanup_created_draft ERR EXIT
           gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "$tag" --notes-file build/dist/release-notes.md
-          names=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$tag" --jq '.assets[].name' | sort)
+          created=$(find_release || true)
+          [[ -n "$created" ]] || { echo "could not find created release $tag after draft creation" >&2; exit 1; }
+          created_release_id=$(jq -r .id <<<"$created")
+          [[ "$created_release_id" =~ ^[0-9]+$ ]] || { echo "created release has an invalid id" >&2; exit 1; }
+          release=$(gh api "repos/${GITHUB_REPOSITORY}/releases/$created_release_id" || true)
+          [[ -n "$release" ]] || { echo "could not read created release $created_release_id" >&2; exit 1; }
+          names=$(jq -r '.assets[].name' <<<"$release" | sort)
           expected=$(printf '%s\n' "${assets[@]##*/}" | sort)
           [[ "$names" == "$expected" ]] || { echo 'release asset set mismatch' >&2; diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$names") || true; exit 1; }
-          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/$created_release_id" -F draft=false >/dev/null
+          trap - ERR EXIT
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Advance UPSTREAM_VERSION through the GitHub API
