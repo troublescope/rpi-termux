@@ -1,14 +1,116 @@
-From d54cc34479fcb9a400dbda162377ef6671a3b49f Mon Sep 17 00:00:00 2001
-From: rpi-termux patch builder <rpi-termux@localhost>
-Date: Mon, 21 Dec 2026 12:18:07 +0000
-Subject: [PATCH] self-update: preserve upstream flags and use Termux assets
-
+From c1138a906ad208c1e26babc8b80ac92093994362 Mon Sep 17 00:00:00 2001
+From: rpi-termux patch refresh <rpi-termux@localhost>
+Subject: [PATCH] self update
 
 diff --git a/crates/rpi-cli/src/updates.rs b/crates/rpi-cli/src/updates.rs
-index 9ae8a315..34746cb4 100644
+index 9ae8a315bb2f501fdf567d478eac9d9cf7c0040b..6b349f3776f422d23986cf1df61690a5074e32f0 100644
 --- a/crates/rpi-cli/src/updates.rs
 +++ b/crates/rpi-cli/src/updates.rs
-@@ -914,6 +914,13 @@ fn reclaim_self_update_artifacts() {
+@@ -23,8 +23,7 @@ const GITHUB_RELEASES_API: &str =
+     "https://api.github.com/repos/bigfish1913/pi-rust/releases?per_page=100";
+ /// The single-release endpoint for the newest non-draft, non-prerelease tag.
+ /// Authoritative version source for the stable CLI channel.
+-const GITHUB_RELEASES_LATEST_API: &str =
+-    "https://api.github.com/repos/bigfish1913/pi-rust/releases/latest";
++const UPSTREAM_UPDATE_REPO: &str = "bigfish1913/pi-rust";
+ const STAGED_RPI_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+ const MAX_STAGED_RPI_OUTPUT_BYTES: usize = 4 * 1024;
+ const MAX_SELF_UPDATE_STATUS_BYTES: u64 = 64 * 1024;
+@@ -472,7 +471,7 @@ fn native_cache_key(package: &crate::install::InstalledNativePackage) -> String
+ fn report_from_cache(cache: &UpdateCache) -> UpdateReport {
+     let mut notices = Vec::new();
+     if let Some(latest) = cache.rpi_latest.as_deref() {
+-        if is_newer(crate::VERSION, latest) {
++        if is_newer_rpi(crate::VERSION, latest) {
+             notices.push(UpdateNotice {
+                 name: "rpi".into(),
+                 current: crate::VERSION.into(),
+@@ -533,7 +532,30 @@ fn windows_paths_equal(left: &Path, right: &Path) -> bool {
+ }
+ 
+ async fn fetch_rpi_latest(client: &reqwest::Client) -> RegistryLookup {
+-    fetch_stable_from_github(client, GITHUB_RELEASES_LATEST_API).await
++    let Some(endpoint) = rpi_releases_latest_api() else {
++        return RegistryLookup::TransientFailure;
++    };
++    fetch_stable_from_github(client, &endpoint).await
++}
++
++fn rpi_releases_latest_api() -> Option<String> {
++    let repo = if rpi_tools::is_termux() {
++        termux_update_repo().ok()?
++    } else {
++        UPSTREAM_UPDATE_REPO.to_owned()
++    };
++    Some(format!(
++        "https://api.github.com/repos/{repo}/releases/latest"
++    ))
++}
++
++fn termux_stable_version_from_release(release: &GithubRelease) -> Option<String> {
++    if release.prerelease || release.draft {
++        return None;
++    }
++    let version = release.tag_name.strip_prefix('v')?;
++    parse_termux_comparable_version(version)?;
++    Some(version.to_string())
+ }
+ 
+ /// The stable version a `/releases/latest` body names, or `None` when the body
+@@ -544,6 +566,9 @@ async fn fetch_rpi_latest(client: &reqwest::Client) -> RegistryLookup {
+ /// stable channel a prerelease. This is deliberately separate from
+ /// `latest_preview_version`, which selects prereleases from the full list.
+ fn stable_version_from_release(release: &GithubRelease) -> Option<String> {
++    if rpi_tools::is_termux() {
++        return termux_stable_version_from_release(release);
++    }
+     if release.prerelease || release.draft {
+         return None;
+     }
+@@ -650,6 +675,32 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
+     }
+ }
+ 
++fn termux_version_is_newer(current: &TermuxVersion, latest: &TermuxVersion) -> bool {
++    match latest.upstream.cmp_precedence(&current.upstream) {
++        std::cmp::Ordering::Greater => true,
++        std::cmp::Ordering::Less => false,
++        std::cmp::Ordering::Equal => latest.build > current.build,
++    }
++}
++
++fn is_newer_termux(current: &str, latest: &str) -> bool {
++    match (
++        parse_termux_comparable_version(current),
++        parse_termux_comparable_version(latest),
++    ) {
++        (Some(current), Some(latest)) => termux_version_is_newer(&current, &latest),
++        _ => false,
++    }
++}
++
++fn is_newer_rpi(current: &str, latest: &str) -> bool {
++    if rpi_tools::is_termux() {
++        is_newer_termux(current, latest)
++    } else {
++        is_newer(current, latest)
++    }
++}
++
+ fn read_cache(path: &Path) -> Option<UpdateCache> {
+     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+ }
+@@ -760,7 +811,8 @@ fn known_latest_rpi(registry_lookup: Option<&str>, cached: Option<&str>) -> Opti
+ }
+ 
+ async fn lookup_latest_rpi() -> Option<(String, bool)> {
+-    lookup_latest_rpi_from(GITHUB_RELEASES_LATEST_API).await
++    let endpoint = rpi_releases_latest_api()?;
++    lookup_latest_rpi_from(&endpoint).await
+ }
+ 
+ /// Resolve the latest stable version and report whether it came from a live
+@@ -914,6 +966,13 @@ fn reclaim_self_update_artifacts() {
  /// Download a verified CLI release by default; --build explicitly selects Cargo.
  /// Both paths use the same staging validation and transactional replacement.
  pub fn run_self_update(args: &[String]) -> i32 {
@@ -22,7 +124,7 @@ index 9ae8a315..34746cb4 100644
      let offline = crate::args::normalize_offline_mode(args);
      let args = crate::args::without_offline_flag(args);
      let (force, build, channel, cdn_base) = match parse_self_update_args(&args) {
-@@ -1086,6 +1093,314 @@ pub fn run_self_update(args: &[String]) -> i32 {
+@@ -1086,6 +1145,350 @@ pub fn run_self_update(args: &[String]) -> i32 {
      code
  }
  
@@ -33,14 +135,30 @@ index 9ae8a315..34746cb4 100644
 +    _ => "troublescope/rpi-termux",
 +};
 +
-+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
++fn validate_update_repo(repo: &str) -> Result<(), String> {
++    if repo.split('/').count() != 2 || repo.contains("..") {
++        return Err("RPI_UPDATE_REPO must be owner/repository".into());
++    }
++    Ok(())
++}
++
++fn termux_update_repo() -> Result<String, String> {
++    let repo = std::env::var("RPI_UPDATE_REPO")
++        .ok()
++        .filter(|value| !value.is_empty())
++        .unwrap_or_else(|| TERMUX_DEFAULT_UPDATE_REPO.into());
++    validate_update_repo(&repo)?;
++    Ok(repo)
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
 +struct TermuxVersion {
 +    upstream: semver::Version,
 +    build: u64,
 +}
 +
 +fn parse_termux_version(tag: &str) -> Result<TermuxVersion, String> {
-+    let version = tag.trim_start_matches('v');
++    let version = tag.strip_prefix('v').unwrap_or(tag);
 +    let (upstream, build) = version
 +        .rsplit_once("-termux.")
 +        .ok_or_else(|| format!("invalid Termux release version: {tag}"))?;
@@ -52,13 +170,22 @@ index 9ae8a315..34746cb4 100644
 +    Ok(TermuxVersion { upstream, build })
 +}
 +
-+fn current_termux_version() -> Result<TermuxVersion, String> {
-+    if let Ok(version) = parse_termux_version(crate::VERSION) {
-+        return Ok(version);
++fn parse_termux_comparable_version(value: &str) -> Option<TermuxVersion> {
++    let value = value.trim();
++    if value.contains("-termux.") {
++        return parse_termux_version(value).ok();
 +    }
-+    let upstream = semver::Version::parse(crate::VERSION)
-+        .map_err(|_| format!("invalid current version: {}", crate::VERSION))?;
-+    Ok(TermuxVersion { upstream, build: 0 })
++    let version = value.strip_prefix('v').unwrap_or(value);
++    let upstream = semver::Version::parse(version).ok()?;
++    upstream
++        .pre
++        .is_empty()
++        .then_some(TermuxVersion { upstream, build: 0 })
++}
++
++fn current_termux_version() -> Result<TermuxVersion, String> {
++    parse_termux_comparable_version(crate::VERSION)
++        .ok_or_else(|| format!("invalid current version: {}", crate::VERSION))
 +}
 +
 +/// Termux uses the same `rpi update` command and its existing flags, but the
@@ -152,13 +279,23 @@ index 9ae8a315..34746cb4 100644
 +    force: bool,
 +    cdn: Option<&str>,
 +) -> Result<Option<String>, String> {
-+    let repo = std::env::var("RPI_UPDATE_REPO")
-+        .ok()
-+        .filter(|value| !value.is_empty())
-+        .unwrap_or_else(|| TERMUX_DEFAULT_UPDATE_REPO.into());
-+    if repo.split('/').count() != 2 || repo.contains("..") {
-+        return Err("RPI_UPDATE_REPO must be owner/repository".into());
-+    }
++    let requested = requested.to_owned();
++    let cdn = cdn.map(str::to_owned);
++    std::thread::Builder::new()
++        .name("rpi-termux-update".into())
++        .spawn(move || update_termux_binary_blocking(&requested, check_only, force, cdn.as_deref()))
++        .map_err(|error| error.to_string())?
++        .join()
++        .map_err(|_| "Termux update worker panicked".to_string())?
++}
++
++fn update_termux_binary_blocking(
++    requested: &str,
++    check_only: bool,
++    force: bool,
++    cdn: Option<&str>,
++) -> Result<Option<String>, String> {
++    let repo = termux_update_repo()?;
 +    let runtime = tokio::runtime::Builder::new_current_thread()
 +        .enable_all()
 +        .build()
@@ -223,7 +360,7 @@ index 9ae8a315..34746cb4 100644
 +        if check_only {
 +            return Ok((tag, Vec::new(), String::new()));
 +        }
-+        if requested == "latest" && !force && latest <= current {
++        if requested == "latest" && !force && !termux_version_is_newer(&current, &latest) {
 +            return Ok((tag, Vec::new(), String::new()));
 +        }
 +        let archive_name = format!("rpi-{tag}-aarch64-linux-android.tar.gz");
@@ -260,7 +397,8 @@ index 9ae8a315..34746cb4 100644
 +    if check_only {
 +        let current = current_termux_version()?;
 +        let latest = parse_termux_version(&tag)?;
-+        return Ok((latest > current).then_some(tag.trim_start_matches('v').to_owned()));
++        return Ok(termux_version_is_newer(&current, &latest)
++            .then_some(tag.trim_start_matches('v').to_owned()));
 +    }
 +    if archive.is_empty() {
 +        return Ok(None);
@@ -337,8 +475,169 @@ index 9ae8a315..34746cb4 100644
  fn pending_staged_version(channel: UpdateChannel) -> Option<semver::Version> {
      let agent_dir = crate::config::agent_dir().ok()?;
      let update_root = agent_dir.join("self-update");
+@@ -2803,7 +3206,7 @@ fn build_inventory_from_cache() -> UpdateInventory {
+     let host_latest = cache
+         .rpi_latest
+         .as_ref()
+-        .filter(|latest| is_newer(crate::VERSION, latest))
++        .filter(|latest| is_newer_rpi(crate::VERSION, latest))
+         .cloned();
+     UpdateInventory {
+         current_version: crate::VERSION.to_owned(),
+@@ -4002,6 +4405,151 @@ mod tests {
+         assert!(!is_newer("nightly", "1.0.0"));
+     }
+ 
++    #[test]
++    fn compares_termux_release_versions_explicitly() {
++        use super::{is_newer_termux, parse_termux_comparable_version};
++
++        assert!(!is_newer_termux("v1.4.0-termux.1", "1.4.0-termux.1"));
++        assert!(!is_newer_termux("1.4.0-termux.1", "v1.4.0-termux.1"));
++        assert!(is_newer_termux("1.4.0-termux.1", "1.4.0-termux.2"));
++        assert!(is_newer_termux("v1.4.0-termux.9", "v1.4.0-termux.10"));
++        assert!(!is_newer_termux("1.4.0-termux.2", "1.4.0-termux.1"));
++        assert!(is_newer_termux("1.4.0-termux.9", "1.4.1-termux.1"));
++        assert!(!is_newer_termux("1.4.1-termux.1", "1.4.0-termux.9"));
++
++        // A plain upstream tag has no Termux build counter. The matching base
++        // release must not supersede an existing Termux build.
++        assert!(!is_newer_termux("1.4.0-termux.1", "1.4.0"));
++        assert!(!is_newer_termux("v1.4.0-termux.2", "v1.4.0"));
++        assert!(is_newer_termux("1.4.0", "1.4.0-termux.1"));
++        assert!(is_newer_termux("1.4.0-termux.1", "1.4.1"));
++
++        for malformed in [
++            "nightly",
++            "v1.4.0-termux.",
++            "v1.4.0-termux.x",
++            "v1.4.0-termux.1.2",
++            "v1.4.0-other.1",
++            "vv1.4.0-termux.1",
++        ] {
++            assert!(
++                parse_termux_comparable_version(malformed).is_none(),
++                "{malformed}"
++            );
++            assert!(!is_newer_termux("1.4.0-termux.1", malformed), "{malformed}");
++            assert!(!is_newer_termux(malformed, "1.4.0-termux.1"), "{malformed}");
++        }
++    }
++
++    #[test]
++    fn termux_release_tags_are_normalized_and_validated() {
++        use super::{termux_stable_version_from_release, GithubRelease};
++        let release = |tag: &str, draft: bool, prerelease: bool| GithubRelease {
++            tag_name: tag.into(),
++            draft,
++            prerelease,
++        };
++
++        assert_eq!(
++            termux_stable_version_from_release(&release("v1.4.0-termux.2", false, false))
++                .as_deref(),
++            Some("1.4.0-termux.2")
++        );
++        assert_eq!(
++            termux_stable_version_from_release(&release("v1.4.0", false, false)).as_deref(),
++            Some("1.4.0")
++        );
++        for tag in [
++            "1.4.0-termux.1",
++            "v1.4.0-termux.x",
++            "v1.4.0-other.1",
++            "vnot-semver",
++        ] {
++            assert_eq!(
++                termux_stable_version_from_release(&release(tag, false, false)),
++                None,
++                "{tag}"
++            );
++        }
++        assert_eq!(
++            termux_stable_version_from_release(&release("v1.4.0-termux.1", true, false)),
++            None
++        );
++        assert_eq!(
++            termux_stable_version_from_release(&release("v1.4.0-termux.1", false, true)),
++            None
++        );
++    }
++
++    #[test]
++    fn termux_update_endpoint_defaults_to_termux_repo_and_honors_override() {
++        let _guard = crate::config::test_support::env_lock()
++            .lock()
++            .unwrap_or_else(|p| p.into_inner());
++        let _restore_termux = RestoreEnv::capture("TERMUX_VERSION");
++        let _restore_repo = RestoreEnv::capture("RPI_UPDATE_REPO");
++
++        std::env::remove_var("TERMUX_VERSION");
++        std::env::remove_var("RPI_UPDATE_REPO");
++        assert_eq!(
++            super::rpi_releases_latest_api().as_deref(),
++            Some("https://api.github.com/repos/bigfish1913/pi-rust/releases/latest")
++        );
++
++        std::env::set_var("TERMUX_VERSION", "0.118.0");
++        assert_eq!(super::TERMUX_DEFAULT_UPDATE_REPO, "troublescope/rpi-termux");
++        assert_eq!(
++            super::rpi_releases_latest_api().as_deref(),
++            Some("https://api.github.com/repos/troublescope/rpi-termux/releases/latest")
++        );
++
++        std::env::set_var("RPI_UPDATE_REPO", "example/custom-rpi");
++        assert_eq!(
++            super::rpi_releases_latest_api().as_deref(),
++            Some("https://api.github.com/repos/example/custom-rpi/releases/latest")
++        );
++
++        std::env::set_var("RPI_UPDATE_REPO", "invalid");
++        assert_eq!(super::rpi_releases_latest_api(), None);
++    }
++
++    #[test]
++    fn termux_update_notice_suppresses_equal_version_and_reports_newer() {
++        let _guard = crate::config::test_support::env_lock()
++            .lock()
++            .unwrap_or_else(|p| p.into_inner());
++        let _restore_termux = RestoreEnv::capture("TERMUX_VERSION");
++        std::env::set_var("TERMUX_VERSION", "0.118.0");
++
++        let mut cache = super::UpdateCache {
++            rpi_latest: Some(crate::VERSION.to_string()),
++            ..Default::default()
++        };
++        assert!(super::report_from_cache(&cache).notices.is_empty());
++
++        cache.rpi_latest = Some("99.0.0-termux.1".into());
++        let report = super::report_from_cache(&cache);
++        assert_eq!(report.notices.len(), 1);
++        assert_eq!(report.notices[0].latest, "99.0.0-termux.1");
++    }
++
++    #[tokio::test]
++    async fn unreachable_update_endpoint_fails_quietly() {
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let address = listener.local_addr().unwrap();
++        drop(listener);
++        let client = reqwest::Client::builder()
++            .timeout(std::time::Duration::from_millis(500))
++            .build()
++            .unwrap();
++        let result =
++            super::fetch_stable_from_github(&client, &format!("http://{address}/latest")).await;
++        assert_eq!(result, super::RegistryLookup::TransientFailure);
++        assert!(super::report_from_cache(&super::UpdateCache::default())
++            .notices
++            .is_empty());
++    }
++
+     #[test]
+     fn failed_item_checks_keep_only_corresponding_cached_values() {
+         let cached = BTreeMap::from([
 diff --git a/crates/rpi-plugin-sdk/src/lib.rs b/crates/rpi-plugin-sdk/src/lib.rs
-index 2ba64890..f90e497e 100644
+index 2ba6489028f1a6c557db2282f0fc5d5992a43ad1..f90e497e1f5bd7ba74fd2944fb23fede736ce3c0 100644
 --- a/crates/rpi-plugin-sdk/src/lib.rs
 +++ b/crates/rpi-plugin-sdk/src/lib.rs
 @@ -752,9 +752,12 @@ pub const HOST_NAME: &str = "rpi";
@@ -356,6 +655,3 @@ index 2ba64890..f90e497e 100644
  };
  
  /// Environment variable carrying the id of the session this process serves.
--- 
-2.47.3
-
